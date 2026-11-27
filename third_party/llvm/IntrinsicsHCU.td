@@ -726,9 +726,10 @@ class HCUCvtScalePkF8FromF32Intrinsic<string builtin_name> :
             [llvm_float_ty, // src0
              llvm_float_ty, // src1
              llvm_i32_ty,   // scale data
+             llvm_i32_ty,   // src2: other bits preserved by opsel
              llvm_i1_ty,    // op_sel for dst (0:selects 2 low bytes, 1:selects 2 high bytes)
              llvm_i32_ty],  // scale_sel for scale data (select byte [0..3])
-            [IntrNoMem, IntrWillReturn, ImmArg<ArgIndex<3>>, ImmArg<ArgIndex<4>>]>;
+            [IntrNoMem, IntrWillReturn, ImmArg<ArgIndex<4>>, ImmArg<ArgIndex<5>>]>;
 
 def int_hcu_cvt_scale_pk_fp8_f32 : HCUCvtScalePkF8FromF32Intrinsic<"__builtin_hcu_cvt_scale_pk_fp8_f32">;
 def int_hcu_cvt_scale_pk_bf8_f32 : HCUCvtScalePkF8FromF32Intrinsic<"__builtin_hcu_cvt_scale_pk_bf8_f32">;
