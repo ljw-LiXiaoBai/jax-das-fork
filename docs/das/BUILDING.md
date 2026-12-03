@@ -18,7 +18,7 @@
 
 ## 支持的 HCU 目标
 
-`gfx906`、`gfx926`、`gfx928`、`gfx936`、`gfx938`。
+`gfx906`、`gfx926`、`gfx928`、`gfx936`、`gfx938`、`gfx92a`。
 
 未显式指定目标时，构建会调用 `rocm_agent_enumerator` 自动探测本机 HCU 架构。
 

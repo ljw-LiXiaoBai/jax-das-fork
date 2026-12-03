@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -147,6 +151,13 @@ TEST(RocmComputeCapability, Accessors) {
       RocmComputeCapability{"gfx1250"}.has_packed_bf16_atomics_support());
   EXPECT_TRUE(RocmComputeCapability{"gfx1250"}.has_ocp_fp8_support());
   EXPECT_TRUE(RocmComputeCapability{"gfx1250"}.has_mx_type_support());
+
+  EXPECT_TRUE(RocmComputeCapability{"gfx92a"}.has_ocp_fp8_support());
+  EXPECT_TRUE(RocmComputeCapability{"gfx92a"}.has_fp8_support());
+  EXPECT_FALSE(RocmComputeCapability{"gfx92a"}.has_mx_type_support());
+  EXPECT_TRUE(RocmComputeCapability{"gfx946"}.has_ocp_fp8_support());
+  EXPECT_TRUE(RocmComputeCapability{"gfx946"}.has_mx_type_support());
+  EXPECT_TRUE(RocmComputeCapability{"gfx946"}.has_fp8_support());
 
   EXPECT_TRUE(RocmComputeCapability{"gfx1250"}.has_tdm_support());
   EXPECT_FALSE(RocmComputeCapability{"gfx942"}.has_tdm_support());

@@ -5,7 +5,7 @@ common:hcu_base --config=rocm_base
 common:hcu_base --config=clang_local
 common:hcu_base --extra_toolchains=@local_config_rocm//crosstool:toolchain-linux-x86_64
 common:hcu_base --repo_env=ROCM_PATH=/opt/dtk
-common:hcu_base --repo_env=TF_ROCM_AMDGPU_TARGETS="gfx906,gfx926,gfx928,gfx936,gfx938"
+common:hcu_base --repo_env=TF_ROCM_AMDGPU_TARGETS="gfx906,gfx926,gfx928,gfx936,gfx938,gfx92a"
 common:hcu_base --action_env=CLANG_COMPILER_PATH="/opt/dtk/aillvm/bin/clang"
 common:hcu_base --action_env=HIPCC_PATH="/opt/dtk/aillvm/bin/clang"
 common:hcu_base --action_env=HOST_COMPILER="/opt/dtk/aillvm/bin/clang"

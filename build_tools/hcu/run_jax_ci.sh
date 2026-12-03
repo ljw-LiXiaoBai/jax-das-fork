@@ -13,7 +13,7 @@ source ci/envs/default.env
 
 DTK_DIR="${DTK_DIR:-/opt/dtk}"
 AILLVM_DIR="${AILLVM_DIR:-${DTK_DIR}/aillvm}"
-TF_ROCM_AMDGPU_TARGETS="${TF_ROCM_AMDGPU_TARGETS:-gfx906,gfx926,gfx928,gfx936,gfx938}"
+TF_ROCM_AMDGPU_TARGETS="${TF_ROCM_AMDGPU_TARGETS:-gfx906,gfx926,gfx928,gfx936,gfx938,gfx92a}"
 HCU_CODEGEN_CONFIG="${HCU_CODEGEN_CONFIG:-hcu}"
 HCU_CLANG="${AILLVM_DIR}/bin/clang"
 HCU_CLANGXX="${AILLVM_DIR}/bin/clang++"
