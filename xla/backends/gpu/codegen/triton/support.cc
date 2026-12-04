@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -676,6 +680,13 @@ CodegenDecision IsTritonSupportedDot(
 CodegenDecision IsTritonSupportedScaledDot(
     const HloScaledDotInstruction& dot,
     const se::GpuComputeCapability& gpu_version) {
+  // HCU Triton only supports scaled-dot on architectures with MX support.
+  if (const auto* rocm_cc = gpu_version.rocm_compute_capability();
+      rocm_cc != nullptr && rocm_cc->is_hcu_gfx9() &&
+      !rocm_cc->has_mx_type_support()) {
+    return CodegenDecision::Forbid(
+        "Scaled dot is not supported on HCU without MX support.");
+  }
   CHECK_GE(dot.operand_count(), 4);
   PrimitiveType lhs_type = dot.operand(0)->shape().element_type();
   PrimitiveType rhs_type = dot.operand(1)->shape().element_type();

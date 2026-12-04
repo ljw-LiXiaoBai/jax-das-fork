@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -2470,6 +2474,10 @@ TEST_P(TritonScaledDotGemmTest, FP8ScaledDotGetsFusedAndExecutesCorrectly) {
       cc && !cc->IsAtLeastBlackwell()) {
     GTEST_SKIP() << "Skipping test for pre-Blackwell GPUs.";
   }
+  if (auto cc = GpuComputeCapability().rocm_compute_capability();
+      cc && cc->is_hcu_gfx9() && !cc->has_mx_type_support()) {
+    GTEST_SKIP() << "Skipping test for HCU without MX support.";
+  }
   constexpr absl::string_view kHloTextTemplate = R"hlo(
 HloModule FP8ScaledDotGetsFusedAndExecutesCorrectly
 
@@ -2723,6 +2731,10 @@ TEST_P(TritonScaledDotTest,
       cc && !cc->IsAtLeastHopper()) {
     GTEST_SKIP() << "Scaled dot isn't supported by Triton for pre-Hopper GPUs.";
   }
+  if (auto cc = GpuComputeCapability().rocm_compute_capability();
+      cc && cc->is_hcu_gfx9() && !cc->has_mx_type_support()) {
+    GTEST_SKIP() << "Skipping test for HCU without MX support.";
+  }
   constexpr absl::string_view kHloTextTemplate = R"hlo(
 HloModule ScaledDotWithOmmittedLhsScaleGetFusedAndExecutedCorrectly
 
@@ -2820,6 +2832,10 @@ TEST_P(TritonScaledDotTest, ScaledDotWithBatchGetFusedAndExecutedCorrectly) {
       cc && !cc->IsAtLeastHopper()) {
     GTEST_SKIP() << "Scaled dot isn't supported by Triton for pre-Hopper GPUs.";
   }
+  if (auto cc = GpuComputeCapability().rocm_compute_capability();
+      cc && cc->is_hcu_gfx9() && !cc->has_mx_type_support()) {
+    GTEST_SKIP() << "Skipping test for HCU without MX support.";
+  }
   constexpr absl::string_view kHloTextTemplate = R"hlo(
 HloModule ScaledDotWithBatchGetFusedAndExecutedCorrectly
 
@@ -2867,6 +2883,10 @@ TEST_P(TritonScaledDotTest, BroadcastAndReshapeGetFused) {
   if (auto cc = GpuComputeCapability().cuda_compute_capability();
       cc && !cc->IsAtLeastHopper()) {
     GTEST_SKIP() << "Scaled dot isn't supported by Triton for pre-Hopper GPUs.";
+  }
+  if (auto cc = GpuComputeCapability().rocm_compute_capability();
+      cc && cc->is_hcu_gfx9() && !cc->has_mx_type_support()) {
+    GTEST_SKIP() << "Skipping test for HCU without MX support.";
   }
   constexpr absl::string_view kHloTextTemplate = R"hlo(
 HloModule ScaledDotWithBatchGetFusedAndExecutedCorrectly
