@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2022 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -150,9 +154,13 @@ CublasLtMatmulThunk::GetCachedMatmulPlan(const ExecuteParams& params) {
   // If autotuning is disabled, there is no point on retrieving all
   // algorithms, it's enough to get the default one only.
   size_t num_algorithms = algorithm_idx_ == 0 ? 1 : GemmConfig::kNumAlgorithms;
+  size_t workspace_size = autotune_workspace_size_;
+  if (workspace_size == 0 && workspace_.has_value()) {
+    workspace_size = workspace_->slice.size();
+  }
   return blas_lt->GetOrCreateMatmulPlanWithAlgorithm(
       canonical_hlo_, create, algorithm_idx_, num_algorithms,
-      autotune_workspace_size_);
+      workspace_size);
 }
 
 absl::Status CublasLtMatmulThunk::Initialize(const InitializeParams& params) {

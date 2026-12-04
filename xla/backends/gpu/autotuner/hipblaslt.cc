@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -389,7 +393,20 @@ HipblasLtBackend::GetDefaultConfig(const HloInstruction& instr) {
   }
 
   auto config = std::make_unique<BackendConfig>();
-  config->mutable_gemm()->set_algorithm(0);
+  auto* gemm_key = config->mutable_gemm();
+  gemm_key->set_algorithm(0);
+  if (IsCublasLtMatmul(instr) || IsCublasLtMatmulF8(instr)) {
+    int64_t workspace_size = GemmConfig::kDefaultWorkspace;
+    if (instr.shape().IsTuple() && !instr.shape().tuple_shapes().empty()) {
+      const Shape& workspace_shape = instr.shape().tuple_shapes().back();
+      if (workspace_shape.element_type() == S8 &&
+          workspace_shape.dimensions().size() == 1 &&
+          workspace_shape.dimensions(0) > 0) {
+        workspace_size = ShapeUtil::ByteSizeOf(workspace_shape);
+      }
+    }
+    gemm_key->set_autotune_workspace_size(workspace_size);
+  }
   return config;
 }
 

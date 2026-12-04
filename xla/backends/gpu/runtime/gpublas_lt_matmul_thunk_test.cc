@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -358,6 +362,40 @@ ENTRY AddDotsFunc {
   EXPECT_EQ(blas_lt->GetMatmulPlanCacheSize(), 1);
 }
 
+TEST_F(GpuBlasLtMatmulThunkTest, BatchedFp8WithoutAutotune) {
+  const auto* rocm_cc = gpu_comp().rocm_compute_capability();
+  if (rocm_cc == nullptr || rocm_cc->gfx_version() != "gfx92a") {
+    GTEST_SKIP() << "Requires gfx92a";
+  }
+
+  constexpr absl::string_view hlo = R"(
+HloModule BatchedFp8
+
+ENTRY test {
+  lhs = f8e4m3fn[10,16,32] parameter(0)
+  rhs = f8e4m3fn[10,32,16] parameter(1)
+  lhs_f32 = f32[10,16,32] convert(lhs)
+  rhs_f32 = f32[10,32,16] convert(rhs)
+  lhs_scale = f32[] parameter(2)
+  rhs_scale = f32[] parameter(3)
+  lhs_scale_bcast = f32[10,16,32] broadcast(lhs_scale), dimensions={}
+  rhs_scale_bcast = f32[10,32,16] broadcast(rhs_scale), dimensions={}
+  lhs_unscaled = f32[10,16,32] multiply(lhs_f32, lhs_scale_bcast)
+  rhs_unscaled = f32[10,32,16] multiply(rhs_f32, rhs_scale_bcast)
+  ROOT out = f32[10,16,16] dot(lhs_unscaled, rhs_unscaled), lhs_contracting_dims={2}, rhs_contracting_dims={1}, lhs_batch_dims={0}, rhs_batch_dims={0}
+})";
+
+  for (bool deterministic : {false, true}) {
+    HloModuleConfig config = GetModuleConfigForTest();
+    auto& debug_options = config.mutable_debug_options();
+    debug_options.set_xla_gpu_autotune_level(0);
+    debug_options.set_xla_gpu_deterministic_ops(deterministic);
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         ParseAndReturnVerifiedModule(hlo, config));
+    EXPECT_TRUE(RunAndCompare(std::move(module), ErrorSpec{1e-2, 1e-2}));
+  }
+}
+
 TEST_F(GpuBlasLtMatmulThunkTest, GroupedGemmWithAutotuneOneCacheEntry) {
   auto* rocm = gpu_comp().rocm_compute_capability();
   if (rocm == nullptr || !rocm->gfx9_mi300_series()) {
@@ -484,6 +522,28 @@ TEST_F(GpuBlasLtMatmulThunkTest, CacheUnitTest) {
     }
   }
   EXPECT_TRUE(size.has_value() && static_cast<int>(*size <= mod));
+}
+
+TEST_F(GpuBlasLtMatmulThunkTest, FailedPlanCreationDoesNotPoisonCache) {
+  MockBlasLt blas_lt;
+  int create_count = 0;
+  auto create = [&]() -> absl::StatusOr<se::gpu::BlasLt::MatmulPlanPtr> {
+    if (++create_count == 1) {
+      return absl::InternalError("plan creation failed");
+    }
+    return std::make_unique<MockMatmulPlan>();
+  };
+
+  auto failed = blas_lt.GetOrCreateMatmulPlanWithAlgorithm("same-key", create,
+                                                          0, 1, 0);
+  EXPECT_FALSE(failed.ok());
+  EXPECT_EQ(blas_lt.GetMatmulPlanCacheSize(), 0);
+
+  auto recovered = blas_lt.GetOrCreateMatmulPlanWithAlgorithm("same-key", create,
+                                                             0, 1, 0);
+  ASSERT_OK(recovered.status());
+  EXPECT_EQ(create_count, 2);
+  EXPECT_EQ(blas_lt.GetMatmulPlanCacheSize(), 1);
 }
 
 TEST_F(GpuBlasLtMatmulThunkTest, ThunkProtoSerialization) {

@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -19,6 +23,7 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <utility>
+
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
@@ -133,6 +138,10 @@ class BlasLt : public gpu::BlasLt {
       if (palgo == nullptr) {
         return absl::InternalError("Invalid algorithm type!");
       }
+      if (algorithm.workspace_size < scale_workspace_size_) {
+        return absl::InvalidArgumentError(
+            "Matmul workspace is too small for batched FP8 scales");
+      }
       algorithm_ = *palgo;
       workspace_size_ = algorithm.workspace_size;
       return absl::OkStatus();
@@ -149,6 +158,8 @@ class BlasLt : public gpu::BlasLt {
     bool must_swap_operands_;
     mutable std::optional<hipblasLtMatmulAlgo_t> algorithm_;
     size_t workspace_size_ = 0;
+    int64_t batch_size_ = 1;
+    size_t scale_workspace_size_ = 0;
   };  // class RegularMatmulPlan
 
   class GroupedMatmulPlan : public gpu::BlasLt::MatmulPlan {
@@ -230,8 +241,8 @@ class BlasLt : public gpu::BlasLt {
 
   absl::Status Init() override;
 
-  absl::StatusOr<MatmulPlanPtr> GetMatmulPlan(const gpu::GemmConfig& cfg,
-                                              Epilogue epilogue) const override;
+  absl::StatusOr<MatmulPlanPtr> GetMatmulPlan(
+      const gpu::GemmConfig& cfg, Epilogue epilogue) const override;
 
   absl::StatusOr<MatmulPlanPtr> GetMatmulPlan(const gpu::GroupedGemmConfig& cfg,
                                               Epilogue epilogue) const override;

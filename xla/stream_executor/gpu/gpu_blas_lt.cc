@@ -338,15 +338,14 @@ absl::StatusOr<BlasLt::MatmulPlan*> BlasLt::GetOrCreateMatmulPlanWithAlgorithm(
     const std::string& key, PlanCreateFunc create, size_t algorithm_idx,
     size_t num_algorithms, size_t max_workspace_size) {
   absl::MutexLock lock(plan_cache_mu_);
-  auto res = plan_cache_.emplace(key, MatmulPlanPtr{});
-  // New entry inserted: always create a new matmul plan if key is empty,
-  // this is used by command_buffer_thunk test.
-  if (res.second || key.empty()) {
+  auto it = plan_cache_.find(key);
+  if (it == plan_cache_.end() || key.empty()) {
     VLOG(2) << "Creating a plan for: " << key;
-    ABSL_ASSIGN_OR_RETURN(res.first->second, create());
+    ABSL_ASSIGN_OR_RETURN(MatmulPlanPtr created, create());
+    it = plan_cache_.insert_or_assign(key, std::move(created)).first;
     VLOG(2) << "Plan created: cache size: " << plan_cache_.size();
   }
-  auto plan = res.first->second.get();
+  auto plan = it->second.get();
   ABSL_RETURN_IF_ERROR(plan->SetCachedAlgorithm(algorithm_idx, num_algorithms,
                                            max_workspace_size));
   return plan;
