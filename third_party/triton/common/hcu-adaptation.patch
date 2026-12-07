@@ -3684,3 +3684,89 @@ index b3b30c7e17..d3e0738bbf 100644
        LLVM::AsmDialectAttr::get(ctx,
                                  LLVM::AsmDialect::AD_ATT), // asm_dialect
        ArrayAttr::get(ctx, attrs)                           // operand_attrs
+
+diff --git a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAHelpers.h b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAHelpers.h
+--- a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAHelpers.h
++++ b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAHelpers.h
+@@ -1,9 +1,9 @@
+ #include "Utility.h"
++#include "llvm/ADT/bit.h"
+ #include "mlir/Support/LLVM.h"
+ #include "triton/Dialect/TritonNvidiaGPU/IR/NvmmaSmemAttrs.h"
+ #include "triton/Tools/LayoutUtils.h"
+ 
+-#include <bit>
+ 
+ namespace mlir {
+ namespace triton {
+@@ -185,7 +185,7 @@
+       currDesc.leadDimensionBaseOffset = 0;
+     }
+     int32_t smemByteOffsetb128 = smemByteOffsetb8 >> 4;
+-    uint64_t descBits = std::bit_cast<uint64_t>(currDesc) + smemByteOffsetb128;
++    uint64_t descBits = llvm::bit_cast<uint64_t>(currDesc) + smemByteOffsetb128;
+     // Add the base address to the descriptor
+     Value low = tb.add(tb.i32_val(uint32_t(descBits)), baseb128);
+     Value high = tb.i32_val(descBits >> 32);
+@@ -280,7 +280,7 @@
+     assert(getReps(ll, shmemTileInv).has_value());
+ 
+     auto desc =
+-        std::bit_cast<SMEMDescriptor>(mmaVersion == 5 ? 1ULL << 46 : 0ULL);
++        llvm::bit_cast<SMEMDescriptor>(mmaVersion == 5 ? 1ULL << 46 : 0ULL);
+     // The lbo / sbo is defined wrt. the 128b elements
+     desc.leadDimensionBaseOffset = (lbo * bitwidth / 8) >> 4;
+     desc.strideDimensionBaseOffset = (sbo * bitwidth / 8) >> 4;
+diff --git a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAv5.cpp b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAv5.cpp
+--- a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAv5.cpp
++++ b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/MMAv5.cpp
+@@ -2,12 +2,12 @@
+ #include "MMAHelpers.h"
+ #include "PatternTritonGPUOpToLLVM.h"
+ #include "Utility.h"
++#include "llvm/ADT/bit.h"
+ #include "mlir/Support/LLVM.h"
+ #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
+ #include "triton/Dialect/TritonNvidiaGPU/IR/NvmmaSmemAttrs.h"
+ 
+ #include <array>
+-#include <bit>
+ 
+ using namespace mlir;
+ using namespace mlir::triton;
+@@ -212,7 +212,7 @@
+   if (kSize == 64)
+     desc.kSize = 1;
+ 
+-  return b.int_val(32, std::bit_cast<uint32_t>(desc));
++  return b.int_val(32, llvm::bit_cast<uint32_t>(desc));
+ }
+ 
+ static Value createScaleInstDescriptorFp8(ConversionPatternRewriter &rewriter,
+@@ -278,7 +278,7 @@
+     desc.BScaleFactor *= 2;
+   }
+ 
+-  return b.int_val(32, std::bit_cast<uint32_t>(desc));
++  return b.int_val(32, llvm::bit_cast<uint32_t>(desc));
+ }
+ 
+ static Value createScaleInstDescriptorFp4(
+@@ -324,7 +324,7 @@
+     // K96 selectors are byte offsets into three (block32) or six (block16)
+     // consecutive scales, including across scale words.
+     desc.kSizeLower = 1;
+-    return b.int_val(32, std::bit_cast<uint32_t>(desc));
++    return b.int_val(32, llvm::bit_cast<uint32_t>(desc));
+   }
+   if (kSize == 128) {
+     desc.kSizeUpper = 1;
+@@ -356,7 +356,7 @@
+            "MMAv5 with kind=mxf4nvf4 and .block16 only supports SFB_ID 0");
+   }
+ 
+-  return b.int_val(32, std::bit_cast<uint32_t>(desc));
++  return b.int_val(32, llvm::bit_cast<uint32_t>(desc));
+ }
+ 
+ //===----------------------------------------------------------------------===//
