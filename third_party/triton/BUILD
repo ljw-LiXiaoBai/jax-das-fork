@@ -1,4 +1,7 @@
 # copybara:uncomment package(default_applicable_licenses = ["//third_party/tensorflow:license"])
+# Modified by Hygon Information Technology Co., Ltd., 2026.
+
+exports_files(glob(["triton-*.tar.gz"]))
 
 filegroup(
     name = "patch_files",

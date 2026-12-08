@@ -28,8 +28,6 @@ Modified by Hygon Information Technology Co., Ltd., 2026.
 """
 
 common_patch_list = [
-    "//third_party/triton:common/hcu-sync-part1.patch",
-    "//third_party/triton:common/hcu-sync-part2.patch",
     "//third_party/triton:common/discover_backends.patch",
     "//third_party/triton:common/mixed_precision_fix.patch",
     "//third_party/triton:common/mma_limit_pred.patch",

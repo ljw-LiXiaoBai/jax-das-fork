@@ -16,10 +16,9 @@
 #   HCU_JAX_DAS_GIT_URL   optional, jax-das URL, defaults ${CI_SERVER_URL}/dcutoolkit/deeplearing/jax-das.git
 #   HCU_JAX_DAS_REF       optional, jax-das ref, overrides the develop/main default
 #   HCU_JAX_DAS_TOKEN     optional, token used to clone jax-das, default CI_JOB_TOKEN
-#   TRITON_GIT_URL        required, triton URL
-#   HCU_TRITON_DAS_REF    optional, triton branch, tag or commit, default 0d7c9cd41c
+#   TRITON_GIT_URL        optional, enables external Triton instead of the bundled archive
+#   HCU_TRITON_DAS_REF    optional, external Triton ref, defaults to the bundled commit
 #   HCU_TRITON_DAS_TOKEN  optional, token used to clone triton, default CI_JOB_TOKEN
-#   HCU_TRITON_DAS_USE    optional, set 0 to keep use the pinned upstream triton from github
 #   HCU_PYTHON_VERSION    optional, default 3.12
 #   CISMI_CARDS           optional, cards requested through CIsmi, default 4
 
@@ -52,21 +51,11 @@ workflow:
   image: "${HARBOR_SITE}/hcu/base/dtk:${DTK_IMAGE_TAG}"
   tags:
     - nmz
-  variables:
-    # Check required repo URLs before installing tools or reserving cards.
-    HCU_REQUIRED_GIT_URLS: "TRITON_GIT_URL"
   before_script:
     - source /opt/dtk/env.sh
     - cd "${CI_PROJECT_DIR}"
     - export DTK_VERSION="${DTK_IMAGE_TAG%%-*}"
     - test -n "${DTK_VERSION}" || (echo "Cannot parse DTK version from ${DTK_IMAGE_TAG}" && exit 1)
-    - |
-      for name in ${HCU_REQUIRED_GIT_URLS:-}; do
-          if [ -z "$(printenv "${name}" || true)" ]; then
-              echo "${name} is not set for this pipeline (check CI/CD Variables; protected variables are not available to unprotected branches)" >&2
-              exit 1
-          fi
-      done
     - bash build_tools/hcu/setup_hcu_ci_env.sh
     - test -n "${PYPI_URL}" || (echo "PYPI_URL is not set for this pipeline (check CI/CD Variables; protected variables are not available to unprotected branches)" && exit 1)
     - export PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk$(echo ${DTK_VERSION} | tr -d '.')/+simple/"
@@ -87,15 +76,28 @@ workflow:
       if [ "${visible}" != "${expected}" ]; then
           echo "WARNING: only ${visible} of ${expected} reserved card(s) are enumerable by rocminfo." >&2
       fi
-    # Pack the HCU Triton fork into TRITON_GZ to avoid hardcoded paths.
+    # Use the bundled Triton archive unless an external URL is provided.
     - |
-      if [ "${HCU_TRITON_DAS_USE:-1}" = "0" ]; then
-          echo "@triton: pinned upstream archive (HCU_TRITON_DAS_USE=0)"
+      if [ -z "${TRITON_GIT_URL:-}" ]; then
+          echo "@triton: bundled archive"
       else
-          TRITON_DAS_REF="${HCU_TRITON_DAS_REF:-0d7c9cd41c669b272b3fee2e1a55a09f2bf0bd18}"
-          token="${HCU_TRITON_DAS_TOKEN:-${CI_JOB_TOKEN}}"
+          TRITON_DAS_REF="${HCU_TRITON_DAS_REF:-dc1d0e6d40c09e72241495bc00c15247b7092d96}"
+          # Only hand the job token to our own GitLab host; anything else needs
+          # an explicit HCU_TRITON_DAS_TOKEN.
+          case "${TRITON_GIT_URL}" in
+            "${CI_SERVER_URL%/}"/*)
+              token="${HCU_TRITON_DAS_TOKEN:-${CI_JOB_TOKEN}}" ;;
+            *)
+              if [ -z "${HCU_TRITON_DAS_TOKEN:-}" ]; then
+                  echo "HCU_TRITON_DAS_TOKEN is required for TRITON_GIT_URL=${TRITON_GIT_URL}" >&2
+                  exit 1
+              fi
+              token="${HCU_TRITON_DAS_TOKEN}" ;;
+          esac
+          workdir="$(mktemp -d /tmp/triton-src.XXXXXX)"
+          trap 'rm -rf "${workdir}"' EXIT
           askpass="$(mktemp /tmp/git-askpass.XXXXXX)"
-          trap 'rm -f "${askpass}"' EXIT
+          trap 'rm -rf "${workdir}"; rm -f "${askpass}"' EXIT
           cat > "${askpass}" << 'SCRIPT'
       #!/bin/sh
       case "$1" in
@@ -104,27 +106,27 @@ workflow:
       esac
       SCRIPT
           chmod 700 "${askpass}"
-          rm -rf /tmp/triton-src
-          git -c init.defaultBranch=main init -q /tmp/triton-src
-          git -C /tmp/triton-src remote add origin "${TRITON_GIT_URL}"
+          git -c init.defaultBranch=main init -q "${workdir}"
+          git -C "${workdir}" remote add origin "${TRITON_GIT_URL}"
           if ! GIT_TOKEN="${token}" GIT_ASKPASS="${askpass}" \
               GIT_TERMINAL_PROMPT=0 \
-              git -C /tmp/triton-src fetch --depth 1 origin "${TRITON_DAS_REF}"; then
+              git -C "${workdir}" fetch --depth 1 origin "${TRITON_DAS_REF}"; then
               GIT_TOKEN="${token}" GIT_ASKPASS="${askpass}" \
-                  GIT_TERMINAL_PROMPT=0 git -C /tmp/triton-src fetch origin
-              git -C /tmp/triton-src checkout -q "${TRITON_DAS_REF}"
+                  GIT_TERMINAL_PROMPT=0 git -C "${workdir}" fetch origin
+              git -C "${workdir}" checkout -q "${TRITON_DAS_REF}"
           else
-              git -C /tmp/triton-src checkout -q FETCH_HEAD
+              git -C "${workdir}" checkout -q FETCH_HEAD
           fi
-          TRITON_SHA=$(git -C /tmp/triton-src rev-parse HEAD)
+          TRITON_SHA=$(git -C "${workdir}" rev-parse HEAD)
           export TRITON_GZ_STRIP_PREFIX="triton-${TRITON_SHA}"
           export TRITON_GZ="/tmp/triton-${TRITON_SHA}.tar.gz"
-          git -C /tmp/triton-src archive --format=tgz \
+          git -C "${workdir}" archive --format=tgz \
               --prefix="${TRITON_GZ_STRIP_PREFIX}/" --output="${TRITON_GZ}" HEAD
-          rm -rf /tmp/triton-src
+          export TRITON_GZ_SHA256="$(sha256sum "${TRITON_GZ}" | awk '{print $1}')"
+          rm -rf "${workdir}"
           rm -f "${askpass}"
           trap - EXIT
-          unset token askpass
+          unset token askpass workdir
           echo "@triton: ${TRITON_DAS_REF} ${TRITON_SHA} -> ${TRITON_GZ}"
       fi
 
