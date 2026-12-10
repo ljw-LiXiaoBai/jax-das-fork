@@ -238,6 +238,15 @@ absl::Status BlasLt::Init() {
 auto BlasLt::RegularMatmulPlan::GetAlgorithms(size_t max_algorithm_count,
                                               size_t max_workspace_size) const
     -> absl::StatusOr<std::vector<MatmulAlgorithm>> {
+  if (max_workspace_size < scale_workspace_size_) {
+    return absl::InvalidArgumentError(
+        "Matmul workspace is too small for batched FP8 scales");
+  }
+  const size_t total_workspace_limit = max_workspace_size;
+  max_workspace_size -= scale_workspace_size_;
+  if (scale_workspace_size_ != 0) {
+    max_workspace_size = xla::RoundDownTo<size_t>(max_workspace_size, 256);
+  }
   max_algorithm_count = std::min(max_algorithm_count, size_t{INT_MAX});
   std::vector<hipblasLtMatmulHeuristicResult_t> results(max_algorithm_count);
   {
@@ -318,7 +327,18 @@ auto BlasLt::RegularMatmulPlan::GetAlgorithms(size_t max_algorithm_count,
   algorithms.reserve(results.size());
   for (const hipblasLtMatmulHeuristicResult_t& result : results) {
     if (result.state == HIPBLAS_STATUS_SUCCESS) {  // Skip failed algos.
-      algorithms.push_back({result.algo, result.workspaceSize});
+      size_t workspace_size = result.workspaceSize;
+      if (scale_workspace_size_ != 0) {
+        if (workspace_size > max_workspace_size) {
+          continue;
+        }
+        workspace_size = xla::RoundUpTo<size_t>(workspace_size, 256) +
+                         scale_workspace_size_;
+        if (workspace_size > total_workspace_limit) {
+          continue;
+        }
+      }
+      algorithms.push_back({result.algo, workspace_size});
     }
   }
   return algorithms;
@@ -427,6 +447,22 @@ absl::StatusOr<BlasLt::MatmulPlanPtr> BlasLt::GetMatmulPlan(
   auto plan = std::make_unique<RegularMatmulPlan>(
       *this, std::move(op_desc), std::move(a_desc), std::move(b_desc),
       std::move(c_desc), std::move(d_desc), must_swap_operands);
+
+  const auto* rocm_cc = executor_->GetDeviceDescription()
+                            .gpu_compute_capability()
+                            .rocm_compute_capability();
+  if (rocm_cc != nullptr && rocm_cc->gfx_version() == "gfx92a" &&
+      output_layout.batch_size > 1 &&
+      cfg.scale_mode == gpu::ScaleMode::kTensorScaling &&
+      (xla::primitive_util::IsF8Type(lhs_layout.dtype) ||
+       xla::primitive_util::IsF8Type(rhs_layout.dtype))) {
+    plan->batch_size_ = output_layout.batch_size;
+    plan->scale_workspace_size_ =
+        xla::RoundUpTo<size_t>(size_t{4} *
+                                 static_cast<size_t>(plan->batch_size_) *
+                                 sizeof(float),
+                             256);
+  }
 
   auto assign_alpha_beta = [&](auto scale) {
     using Scale = decltype(scale);
@@ -669,6 +705,7 @@ absl::Status BlasLt::RegularMatmulPlan::ExecuteOnStream(
     return absl::InternalError(
         "Algorithm must be set before calling ExecuteOnStream!");
   }
+  TF_RET_CHECK(workspace_size_ >= scale_workspace_size_);
   DeviceAddressBase a = args.a, b = args.b;
   DeviceAddressBase a_scale = args.a_scale, b_scale = args.b_scale;
   if (must_swap_operands_) {
@@ -696,6 +733,10 @@ absl::Status BlasLt::RegularMatmulPlan::ExecuteOnStream(
       workspace_size = new_size;
     }
   }
+  if (scale_workspace_size_ != 0) {
+    TF_RET_CHECK(workspace_addr != nullptr);
+    workspace_size = workspace_size_ - scale_workspace_size_;
+  }
 
   {
     absl::MutexLock lock(blas_lt_.mu_);
@@ -708,25 +749,52 @@ absl::Status BlasLt::RegularMatmulPlan::ExecuteOnStream(
                               args.bias.opaque()));
     }
 
+    auto broadcast_scale = [&](DeviceAddressBase scale,
+                               size_t slot) -> absl::StatusOr<void*> {
+      if (scale_workspace_size_ == 0 || scale.size() != sizeof(float)) {
+        return scale.opaque();
+      }
+      const size_t slot_bytes = batch_size_ * sizeof(float);
+      char* dst_ptr = static_cast<char*>(workspace_addr) + workspace_size +
+                      slot * slot_bytes;
+      DeviceAddressBase dst_first(dst_ptr, sizeof(float));
+      ABSL_RETURN_IF_ERROR(stream->Memcpy(&dst_first, scale, sizeof(float)));
+      for (int64_t filled = 1; filled < batch_size_; filled *= 2) {
+        size_t copy_bytes =
+            std::min(filled, batch_size_ - filled) * sizeof(float);
+        DeviceAddressBase src_chunk(dst_ptr, copy_bytes);
+        DeviceAddressBase dst_chunk(dst_ptr + filled * sizeof(float),
+                                    copy_bytes);
+        ABSL_RETURN_IF_ERROR(stream->Memcpy(&dst_chunk, src_chunk, copy_bytes));
+      }
+      return dst_ptr;
+    };
+
     if (a_scale != nullptr) {
+      ABSL_ASSIGN_OR_RETURN(void* a_scale_ptr, broadcast_scale(a_scale, 0));
       ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
                               HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-                              a_scale.opaque()));
+                              a_scale_ptr));
     }
     if (b_scale != nullptr) {
+      ABSL_ASSIGN_OR_RETURN(void* b_scale_ptr, broadcast_scale(b_scale, 1));
       ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
                               HIPBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-                              b_scale.opaque()));
+                              b_scale_ptr));
     }
     if (args.c_scale != nullptr) {
+      ABSL_ASSIGN_OR_RETURN(void* c_scale_ptr,
+                            broadcast_scale(args.c_scale, 2));
       ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
                               HIPBLASLT_MATMUL_DESC_C_SCALE_POINTER,
-                              args.c_scale.opaque()));
+                              c_scale_ptr));
     }
     if (args.d_scale != nullptr) {
+      ABSL_ASSIGN_OR_RETURN(void* d_scale_ptr,
+                            broadcast_scale(args.d_scale, 3));
       ABSL_RETURN_IF_ERROR(SetAttr(op_desc_.get(),
                               HIPBLASLT_MATMUL_DESC_D_SCALE_POINTER,
-                              args.d_scale.opaque()));
+                              d_scale_ptr));
     }
     if (args.d_amax != nullptr) {
       return absl::InternalError("hipblaslt does not support amax");
@@ -743,7 +811,7 @@ absl::Status BlasLt::RegularMatmulPlan::ExecuteOnStream(
         blas_lt_.handle_.get(), op_desc_.get(), &alpha_[0], a.opaque(),
         a_desc_.get(), b.opaque(), b_desc_.get(), &beta_[0], args.c.opaque(),
         c_desc_.get(), args.d.opaque(), d_desc_.get(), &algorithm_.value(),
-        workspace_addr, workspace_size,
+        workspace_size > 0 ? workspace_addr : nullptr, workspace_size,
         absl::bit_cast<hipStream_t>(
             stream->platform_specific_handle().stream)));
   }

@@ -212,14 +212,17 @@ static void MakeTTGIR(mlir::OpPassManager* pm,
       mlir::createTritonAMDGPUCanonicalizePointers());
   pm->addPass(mlir::createCanonicalizerPass());
   if (is_hcu) {
-    // HCU defaults: offset asserts and cache swizzle off; the upstream entry point drops these.
-    pm->addPass(mlir::createTritonAMDGPUConvertToBufferOps(
-        {rocm_cc.gfx_version(), /*allowBufferAtomics=*/true,
-         /*analyzeSmallTensorOfst=*/false,
-         /*emitBufferOpsOffsetAssert=*/
-         GetEnvBool("XLA_HCU_BUFFER_OPS_OFFSET_ASSERT", false),
-         /*bufferCacheSwizzle=*/
-         GetEnvBool("XLA_HCU_BUFFER_CACHE_SWIZZLE", false)}));
+    // Assign named fields because useRangeAnalysis precedes bufferCacheSwizzle.
+    mlir::TritonAMDGPUConvertToBufferOpsOptions buffer_opts;
+    buffer_opts.gfxArch = rocm_cc.gfx_version();
+    buffer_opts.allowBufferAtomics = true;
+    buffer_opts.analyzeSmallTensorOfst = false;
+    buffer_opts.emitBufferOpsOffsetAssert =
+        GetEnvBool("XLA_HCU_BUFFER_OPS_OFFSET_ASSERT", false);
+    buffer_opts.useRangeAnalysis = false;
+    buffer_opts.bufferCacheSwizzle =
+        GetEnvBool("XLA_HCU_BUFFER_CACHE_SWIZZLE", false);
+    pm->addPass(mlir::createTritonAMDGPUConvertToBufferOps(buffer_opts));
   } else {
     pm->addPass(mlir::createTritonAMDGPUConvertToBufferOps(
         {rocm_cc.gfx_version(), /*allowBufferAtomics*/ true,

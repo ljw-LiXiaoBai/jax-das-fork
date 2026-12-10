@@ -24,7 +24,7 @@ directly contribute your changes to github.com/triton-lang/triton instead.
 Modified by Hygon Information Technology Co., Ltd., 2026.
 """
 
-# all patch comes in hcu-adaptation.patch
 oss_only_patch_list = [
+    "//third_party/triton:oss_only/build_files.patch",
     # Add new patches just above this line
 ]

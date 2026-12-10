@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -568,8 +572,11 @@ class ConvertFloatAMDPass
     }
     mlir::RewritePatternSet patterns(&getContext());
     bool nativeNanooFp8 = cc_.has_nanoo_fp8_support();
-    patterns.add<RewriteFp8TruncFPattern, RewriteFp8ExtFPattern>(
-        &getContext(), nativeNanooFp8);
+    // HCU lacks cvt.pk.{fp8,bf8}.f32; let ExpandFloatOpsPass lower FP8 trunc.
+    if (!cc_.is_hcu_gfx9()) {
+      patterns.add<RewriteFp8TruncFPattern>(&getContext(), nativeNanooFp8);
+    }
+    patterns.add<RewriteFp8ExtFPattern>(&getContext(), nativeNanooFp8);
     if (mlir::failed(
             mlir::applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       signalPassFailure();

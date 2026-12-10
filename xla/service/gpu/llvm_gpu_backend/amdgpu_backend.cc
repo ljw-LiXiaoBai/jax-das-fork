@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
@@ -737,6 +738,8 @@ class ScopedTempFileRemover {
   ScopedTempFileRemover(const ScopedTempFileRemover&) = delete;
   ScopedTempFileRemover& operator=(const ScopedTempFileRemover&) = delete;
 
+  void Release() { paths_.clear(); }
+
   ~ScopedTempFileRemover() {
     for (const std::string& path : paths_) {
       std::remove(path.c_str());
@@ -766,8 +769,10 @@ absl::StatusOr<std::string> OptimizeAndEmitModuleToHsacoByHcu(
   // The clang stages below can fail at any point, so drop the intermediate
   // files on every exit path; the returned hsaco stays owned by the caller.
   std::optional<ScopedTempFileRemover> remove_temp_files;
+  std::optional<ScopedTempFileRemover> remove_hsaco;
   if (!HsacoCache::i().KeepTempFiles()) {
     remove_temp_files.emplace(std::vector<std::string>{ir_path, asm_path});
+    remove_hsaco.emplace(std::vector<std::string>{hsaco_path});
   }
 
   // HCU clang is based on LLVM 18, so it cannot parse attributes that newer LLVM releases emit in xla 0.11.0.
@@ -869,6 +874,9 @@ absl::StatusOr<std::string> OptimizeAndEmitModuleToHsacoByHcu(
       hsaco_path};
   ABSL_RETURN_IF_ERROR(ExecuteHcuClang(clang_program, hsaco_args));
 
+  if (remove_hsaco) {
+    remove_hsaco->Release();
+  }
   return hsaco_path;
 }
 #endif  // XLA_ROCM_ENABLE_HCU
@@ -1012,11 +1020,11 @@ absl::StatusOr<amdgpu::HsacoResult> CompileToHsacoInternal(
           << module->getModuleIdentifier();
 
   std::vector<uint8_t> hsaco;
+  if (hsaco_temp_path) {
+    *hsaco_temp_path = hsaco_path;
+  }
   if (!HsacoCache::i().ReadFromFile(hsaco_path, &hsaco)) {
     return xla::Internal("Unable to read hsaco output file");
-  }
-  if (hsaco_temp_path) {
-    *hsaco_temp_path = std::move(hsaco_path);
   }
 
   RegisterSpillInfo spill_info = ExtractRegisterSpillingFromHsaco(hsaco);

@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -514,11 +518,8 @@ class AllReduceEmitter {
     mlir::Value remote_buf_ptr_addr = ttir::AddPtrOp::create(
         builder_, ptr_to_i64_type_, remote_input_buffers_i64_, rank_idx);
     mlir::Value remote_buf_i64 =
-        ttir::LoadOp::create(builder_,                      //
-                             remote_buf_ptr_addr,           //
-                             ttir::CacheModifier::NONE,     //
-                             ttir::EvictionPolicy::NORMAL,  //
-                             /*isVolatile=*/false);         //
+        ttir::LoadOp::create(builder_, remote_buf_ptr_addr,
+                             /*isVolatile=*/false);
     mlir::Value remote_buf_ptr_base =
         ttir::IntToPtrOp::create(builder_, ptr_to_elem_type_, remote_buf_i64,
                                  llvm::ArrayRef<mlir::NamedAttribute>{
@@ -555,12 +556,8 @@ class AllReduceEmitter {
     );
     // tensor<tile_shape, elem_storage_type>
     auto next_tile = mlir::cast<xtile::TensorValue>(
-        ttir::LoadOp::create(builder_,                      //
-                             ptrs,                          //
-                             mask,                          //
-                             /*other=*/mlir::Value(),       //
-                             ttir::CacheModifier::NONE,     //
-                             ttir::EvictionPolicy::NORMAL,  //
+        ttir::LoadOp::create(builder_, ptrs, mask,
+                             /*other=*/mlir::Value(),
                              /*isVolatile=*/false)
             .getResult());
     // Workaround(i1_to_i8_workaround) as in fusion_emitter.
@@ -614,9 +611,7 @@ class AllReduceEmitter {
         /*reduced_dims=*/{},         // Not reducing scatter.
         shape                        // The tile shape.
     );
-    ttir::StoreOp::create(builder_, ptrs, storage_tile,
-                          /*mask=*/mask, ttir::CacheModifier::NONE,
-                          ttir::EvictionPolicy::NORMAL);
+    ttir::StoreOp::create(builder_, ptrs, storage_tile, /*mask=*/mask);
     return mlir::success();
   }
 
@@ -730,12 +725,9 @@ class AllReduceEmitter {
                                remote_buffers, rank_ids_i64);
     // Load the 64-bit addresses from the table
     // tensor<world_size x i64>
-    remote_buffers = ttir::LoadOp::create(builder_,                      //
-                                          remote_buffers,                //
-                                          /*mask=*/mlir::Value(),        //
-                                          /*other=*/mlir::Value(),       //
-                                          ttir::CacheModifier::NONE,     //
-                                          ttir::EvictionPolicy::NORMAL,  //
+    remote_buffers = ttir::LoadOp::create(builder_, remote_buffers,
+                                          /*mask=*/mlir::Value(),
+                                          /*other=*/mlir::Value(),
                                           /*isVolatile=*/false)
                          .getResult();
     // tensor<world_size x !ptr<elem_type>>
@@ -814,12 +806,8 @@ class AllReduceEmitter {
         tile_shape);
     // The final gather load tensor<tile_shape x elem_type>
     return mlir::cast<xtile::TensorValue>(
-        ttir::LoadOp::create(builder_,                      //
-                             final_ptrs,                    //
-                             mask,                          //
-                             /*other=*/mlir::Value(),       //
-                             ttir::CacheModifier::NONE,     //
-                             ttir::EvictionPolicy::NORMAL,  //
+        ttir::LoadOp::create(builder_, final_ptrs, mask,
+                             /*other=*/mlir::Value(),
                              /*isVolatile=*/false)
             .getResult());
   }

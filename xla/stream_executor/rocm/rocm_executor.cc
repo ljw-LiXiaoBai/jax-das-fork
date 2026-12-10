@@ -1394,8 +1394,9 @@ bool RocmExecutor::IsHostMemoryPinned(const void* ptr, uint64_t size) {
     return false;
   }
 
-  return reinterpret_cast<const char*>(ptr) + size <=
-         reinterpret_cast<const char*>(start_addr) + range_size;
+  const uint64_t offset =
+      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr)) - start_addr;
+  return offset < range_size && size <= range_size - offset;
 }
 
 absl::StatusOr<const RocmKernel*> RocmExecutor::GetRocmKernel(

@@ -112,7 +112,7 @@ diff --git a/llvm/include/llvm/Object/ELFObjectFile.h b/llvm/include/llvm/Object
 diff --git a/llvm/lib/Target/AMDGPU/GCNProcessors.td b/llvm/lib/Target/AMDGPU/GCNProcessors.td
 --- a/llvm/lib/Target/AMDGPU/GCNProcessors.td
 +++ b/llvm/lib/Target/AMDGPU/GCNProcessors.td
-@@ -188,6 +188,36 @@
+@@ -188,6 +188,41 @@
    let ArchFeatures = ArchFeaturesW64XnackSramEcc;
  }
  
@@ -146,13 +146,18 @@ diff --git a/llvm/lib/Target/AMDGPU/GCNProcessors.td b/llvm/lib/Target/AMDGPU/GC
 +  let ArchFeatures = ArchFeaturesW64XnackSramEcc;
 +}
 +
++def GFX948 : AMDGPUProcessorModel<"gfx948", SIDPGFX950FullSpeedModel,
++  FeatureISAVersion9_5_0.Features, [9, 4, 8]> {
++  let ArchFeatures = ArchFeaturesW64XnackSramEcc;
++}
++
  def GFX9_GENERIC : AMDGPUProcessorModel<"gfx9-generic", SIQuarterSpeedModel,
    FeatureISAVersion9_Generic.Features, [9, 0, 0]> {
    let ArchFeatures = ArchFeaturesW64Xnack;
 diff --git a/llvm/lib/Target/AMDGPU/MCTargetDesc/AMDGPUTargetStreamer.cpp b/llvm/lib/Target/AMDGPU/MCTargetDesc/AMDGPUTargetStreamer.cpp
 --- a/llvm/lib/Target/AMDGPU/MCTargetDesc/AMDGPUTargetStreamer.cpp
 +++ b/llvm/lib/Target/AMDGPU/MCTargetDesc/AMDGPUTargetStreamer.cpp
-@@ -107,6 +107,12 @@
+@@ -107,6 +107,13 @@
    case ELF::EF_AMDGPU_MACH_AMDGCN_GFX90C:  AK = GK_GFX90C;  break;
    case ELF::EF_AMDGPU_MACH_AMDGCN_GFX942:  AK = GK_GFX942;  break;
    case ELF::EF_AMDGPU_MACH_AMDGCN_GFX950:  AK = GK_GFX950;  break;
@@ -162,10 +167,11 @@ diff --git a/llvm/lib/Target/AMDGPU/MCTargetDesc/AMDGPUTargetStreamer.cpp b/llvm
 +  case ELF::EF_HCU_MACH_AMDGCN_GFX936:     AK = GK_GFX936;  break;
 +  case ELF::EF_HCU_MACH_AMDGCN_GFX938:     AK = GK_GFX938;  break;
 +  case ELF::EF_HCU_MACH_AMDGCN_GFX946:     AK = GK_GFX946;  break;
++  case ELF::EF_HCU_MACH_AMDGCN_GFX948:     AK = GK_GFX948;  break;
    case ELF::EF_AMDGPU_MACH_AMDGCN_GFX1010: AK = GK_GFX1010; break;
    case ELF::EF_AMDGPU_MACH_AMDGCN_GFX1011: AK = GK_GFX1011; break;
    case ELF::EF_AMDGPU_MACH_AMDGCN_GFX1012: AK = GK_GFX1012; break;
-@@ -202,6 +208,12 @@
+@@ -202,6 +209,13 @@
    case GK_GFX90C:  return ELF::EF_AMDGPU_MACH_AMDGCN_GFX90C;
    case GK_GFX942:  return ELF::EF_AMDGPU_MACH_AMDGCN_GFX942;
    case GK_GFX950:  return ELF::EF_AMDGPU_MACH_AMDGCN_GFX950;
@@ -175,13 +181,14 @@ diff --git a/llvm/lib/Target/AMDGPU/MCTargetDesc/AMDGPUTargetStreamer.cpp b/llvm
 +  case GK_GFX936:  return ELF::EF_HCU_MACH_AMDGCN_GFX936;
 +  case GK_GFX938:  return ELF::EF_HCU_MACH_AMDGCN_GFX938;
 +  case GK_GFX946:  return ELF::EF_HCU_MACH_AMDGCN_GFX946;
++  case GK_GFX948:  return ELF::EF_HCU_MACH_AMDGCN_GFX948;
    case GK_GFX1010: return ELF::EF_AMDGPU_MACH_AMDGCN_GFX1010;
    case GK_GFX1011: return ELF::EF_AMDGPU_MACH_AMDGCN_GFX1011;
    case GK_GFX1012: return ELF::EF_AMDGPU_MACH_AMDGCN_GFX1012;
 diff --git a/llvm/include/llvm/TargetParser/Triple.h b/llvm/include/llvm/TargetParser/Triple.h
 --- a/llvm/include/llvm/TargetParser/Triple.h
 +++ b/llvm/include/llvm/TargetParser/Triple.h
-@@ -232,6 +232,13 @@
+@@ -232,6 +232,14 @@
      AMDGPUSubArch942,
      AMDGPUSubArch950,
  
@@ -191,6 +198,7 @@ diff --git a/llvm/include/llvm/TargetParser/Triple.h b/llvm/include/llvm/TargetP
 +    AMDGPUSubArch936,
 +    AMDGPUSubArch938,
 +    AMDGPUSubArch946,
++    AMDGPUSubArch948,
 +
      AMDGPUSubArch10_1,
      AMDGPUSubArch1010,
