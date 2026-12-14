@@ -62,12 +62,7 @@ test:hcu_sgpu -- \
 -//xla/service:sharding_remover_test \
 -//xla/service:p2p_schedule_preparation_test \
 -//xla/pjrt/distributed:topology_util_test \
--//xla/pjrt/distributed:client_server_test \
--//xla/stream_executor/rocm:roctracer_wrapper \
--//xla/backends/profiler/gpu:rocm_collector \
--//xla/backends/profiler/gpu:rocm_tracer \
--//xla/backends/profiler/gpu:rocm_collector_test \
--//xla/backends/profiler/gpu:rocm_tracer_test
+-//xla/pjrt/distributed:client_server_test
 
 # align with rocm upstream
 test:hcu_mgpu -- \

@@ -1,5 +1,6 @@
 # Modified by Hygon Information Technology Co., Ltd., 2026.
 
+load("@local_config_rocm//rocm:build_defs.bzl", "if_rocm_is_configured")
 load("@local_config_sycl//sycl:build_defs.bzl", "if_sycl_build_is_configured")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//xla:xla.default.bzl", "xla_cc_test")
@@ -231,7 +232,7 @@ cc_library(
 xla_cc_test(
     name = "compilation_pipeline_test",
     srcs = ["compilation_pipeline_test.cc"],
-    tags = ["gpu"],
+    tags = ["gpu"] + if_rocm_is_configured(["requires-gpu-rocm"]),
     deps = [
         ":compilation_pipeline",
         "//xla/service:platform_util",

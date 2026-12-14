@@ -18,7 +18,7 @@
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
 load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
 load("@config_rocm_hipcc//rocm:build_defs.bzl", "hipcc_config")
-load("@local_config_rocm//rocm:build_defs.bzl", "rocm_gpu_architectures", "rocm_lib_import", "rocm_version_number")
+load("@local_config_rocm//rocm:build_defs.bzl", "hcu_profiler_sdk_library", "rocm_gpu_architectures", "rocm_lib_import", "rocm_version_number")
 
 licenses(["restricted"])  # MPL2, portions GPL v3, LGPL v3, BSD-like
 
@@ -467,23 +467,20 @@ rocm_lib_import(
     ],
 )
 
-# HCU not support rocprofiler sdk now
-cc_library(
+hcu_profiler_sdk_library(
     name = "rocprofiler_sdk",
     data = glob([
         "%{rocm_root}/lib/librocprofiler-sdk*.so*",
         "%{rocm_root}/lib/libhsa-amd-aqlprofile64.so*",
     ]),
-    visibility = ["//visibility:public"],
+    interface_library = "%{rocm_root}/lib/librocprofiler-sdk.so",
     deps = [
         ":amd_comgr_libs",
-        ":rocm_headers_includes",
-        ":rocm_rpath",
         ":system_libs",
     ],
 )
 
-rocm_lib_import(
+hcu_profiler_sdk_library(
     name = "rocprofiler_sdk_roctx",
     data = glob(["%{rocm_root}/lib/librocprofiler-sdk-roctx.so*"]),
     interface_library = "%{rocm_root}/lib/librocprofiler-sdk-roctx.so",

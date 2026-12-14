@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -640,19 +644,40 @@ void RocmTraceCollectorImpl::Flush() {
           << " activity events, and aggregated them into "
           << aggregated_events.size() << " events.";
 
-  // device ids for GPUs filled in by roctracer are not zero indexed.
-  // They are offset by number of CPUs on the machine
-  uint32_t min_device_id = INT32_MAX;
+  // Device ids from rocprofiler are agent handles, not zero indexed. Map them
+  // to gpu_agents_ order so an idle leading GPU does not shift events onto the
+  // wrong plane. Fall back to the old handle offset when agents are unknown.
+  absl::flat_hash_map<uint32_t, int> agent_index;
+  for (int i = 0; i < static_cast<int>(gpu_agents_.size()); ++i) {
+    agent_index[static_cast<uint32_t>(gpu_agents_[i].id.handle)] = i;
+  }
+  uint32_t min_device_id = UINT32_MAX;
 
   for (const auto& event : aggregated_events) {
+    if (event.device_id == RocmTracerEvent::kInvalidDeviceId) {
+      continue;
+    }
     if (event.device_id < min_device_id) {
       min_device_id = event.device_id;
     }
   }
 
   for (auto& event : aggregated_events) {
-    auto id = event.device_id - min_device_id;
-    if (id < num_gpus_) {
+    if (event.device_id == RocmTracerEvent::kInvalidDeviceId) {
+      continue;
+    }
+    int id;
+    if (agent_index.empty()) {
+      id = static_cast<int>(event.device_id - min_device_id);
+    } else {
+      auto it = agent_index.find(event.device_id);
+      if (it == agent_index.end()) {
+        PrintRocmTracerEvent(event, ". Dropped due to invalid device ID!");
+        continue;
+      }
+      id = it->second;
+    }
+    if (id >= 0 && id < num_gpus_) {
       per_device_collector_[id].AddEvent(std::move(event));
     } else {
       PrintRocmTracerEvent(event, ". Dropped due to invalid device ID!");

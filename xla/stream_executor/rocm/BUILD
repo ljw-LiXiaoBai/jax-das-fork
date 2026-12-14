@@ -861,6 +861,7 @@ cc_library(
     tags = [
         "gpu",
         "rocm-only",
+        "skip_rocprofiler_sdk",
     ],
     deps = [
         "@local_config_rocm//rocm:rocm_headers",

@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -43,8 +47,13 @@ class RocmKernelTracer : public HloOpProfiler::KernelTracer,
     CHECK_OK(rocm_tracer_->Enable(options, this));
   }
 
+  ~RocmKernelTracer() override {
+    if (!stopped_) rocm_tracer_->Disable();  // Also flushes buffer.
+  }
+
   uint64_t getMedianKernelTimeNs() && override {
     rocm_tracer_->Disable();  // Also flushes buffer.
+    stopped_ = true;
     if (kernel_times_ns_.empty()) {
       LOG(ERROR) << "No kernel events";
       return 0;
@@ -101,6 +110,7 @@ class RocmKernelTracer : public HloOpProfiler::KernelTracer,
   profiler::RocmTracer* rocm_tracer_;
   std::vector<uint64_t> kernel_times_ns_;
   uint64_t start_timestamp_ns_;
+  bool stopped_ = false;
 };
 
 /*static*/ std::unique_ptr<HloOpProfiler::KernelTracer>
