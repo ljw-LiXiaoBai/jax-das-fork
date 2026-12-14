@@ -198,7 +198,7 @@ jax-test:
       export GIT_ASKPASS=/tmp/git-askpass.sh GIT_TERMINAL_PROMPT=0
       export GIT_TOKEN="${HCU_JAX_DAS_TOKEN:-${CI_JOB_TOKEN}}"
       git clone --depth 1 --branch "${JAX_DAS_BRANCH}" "${JAX_DAS_URL}" jax-das
-      cp build_tools/hcu/run_jax_ci.sh jax-das/ci/
+      cp build_tools/hcu/run_jax_ci.sh build_tools/hcu/hcu_utils.sh jax-das/ci/
     - cd jax-das
     - bash ci/run_jax_ci.sh --test --single_gpu --//jax:build_jaxlib=wheel --//jax:build_jax=true --action_env=JAX_ENABLE_X64=1 --local_test_jobs="${CISMI_CARDS}"
   artifacts:

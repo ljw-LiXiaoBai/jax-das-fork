@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 #
 # The script is maintained in XLA (build_tools/hcu/) but *runs in JAX workspace*
 #
@@ -9,7 +10,9 @@
 
 set -ex -o history -o allexport
 
+# shellcheck source=/dev/null
 source ci/envs/default.env
+SCRIPT_DIR=$(realpath "$(dirname "$0")")
 
 DTK_DIR="${DTK_DIR:-/opt/dtk}"
 AILLVM_DIR="${AILLVM_DIR:-${DTK_DIR}/aillvm}"
@@ -27,11 +30,21 @@ if [[ -z "$JAXCI_XLA_GIT_DIR" && "$JAXCI_CLONE_MAIN_XLA" != 1 ]]; then
     export JAXCI_CLONE_MAIN_XLA=1
 fi
 
+# shellcheck source=/dev/null
 source "ci/utilities/setup_build_environment.sh"
 
-OVERRIDE_XLA_REPO=""
+HCU_UTILS_SCRIPT="${SCRIPT_DIR}/hcu_utils.sh"
+if [[ ! -f "${HCU_UTILS_SCRIPT}" && -f "${JAXCI_XLA_GIT_DIR}/build_tools/hcu/hcu_utils.sh" ]]; then
+  HCU_UTILS_SCRIPT="${JAXCI_XLA_GIT_DIR}/build_tools/hcu/hcu_utils.sh"
+fi
+if [[ ! -f "${HCU_UTILS_SCRIPT}" ]]; then
+  echo "HCU utility script not found: ${HCU_UTILS_SCRIPT}" >&2
+  exit 1
+fi
+
+OVERRIDE_XLA_REPO=()
 if [[ -n "$JAXCI_XLA_GIT_DIR" ]]; then
-  OVERRIDE_XLA_REPO="--override_repository=xla=${JAXCI_XLA_GIT_DIR}"
+  OVERRIDE_XLA_REPO=("--override_repository=xla=${JAXCI_XLA_GIT_DIR}")
 fi
 
 # align with rocm upstream
@@ -119,32 +132,8 @@ fi
 
 ALLOCATED_DEVICES=""
 if [[ -n "${HIP_VISIBLE_DEVICES:-}" ]]; then
-  # HIP wants "2,3", CIsmi and k8s may print "2 3"; accept both.
-  ALLOCATED_DEVICES=$(printf '%s\n' "${HIP_VISIBLE_DEVICES}" | tr -s ',[:space:]' ' ' | sed -e 's/^ *//' -e 's/ *$//')
-  # Ids resolve inside the container and HIP ignores unusable ones, so probe each id alone.
-  if [[ -x "${ROCMINFO:-}" ]]; then
-    verified=""
-    dropped=()
-    for id in ${ALLOCATED_DEVICES}; do
-      count=$(ROCR_VISIBLE_DEVICES="${id}" "${ROCMINFO}" 2>/dev/null \
-        | grep -c "Name: *gfx" || true)
-      [[ "${count}" =~ ^[0-9]+$ ]] || count=0
-      if ((count > 0)); then
-        verified+="${verified:+ }${id}"
-      else
-        dropped+=("${id}")
-      fi
-    done
-    if ((${#dropped[@]})); then
-      echo "WARNING: ${ROCMINFO} cannot enumerate card(s) ${dropped[*]} of HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES}." >&2
-      echo "         ids resolve inside the container, check the scheduler's assignment; dropping them." >&2
-      if [[ -z "${verified}" ]]; then
-        echo "ERROR: none of the requested cards is usable in this container." >&2
-        exit 1
-      fi
-      ALLOCATED_DEVICES="${verified}"
-    fi
-  fi
+  ALLOCATED_DEVICES=$(bash "${HCU_UTILS_SCRIPT}" verify_devices \
+      "${ROCMINFO:-}" "${HIP_VISIBLE_DEVICES}")
   TF_GPU_COUNT=$(printf '%s\n' "${ALLOCATED_DEVICES}" | wc -w | tr -d ' ')
 else
   if [[ -z "$ROCMINFO" || ! -x "$ROCMINFO" ]]; then
@@ -153,7 +142,7 @@ else
     exit 1
   fi
 
-  TF_GPU_COUNT=$("$ROCMINFO" | grep -c "Name: *gfx" || true)
+  TF_GPU_COUNT=$(bash "${HCU_UTILS_SCRIPT}" count_devices "${ROCMINFO}")
 fi
 
 TF_TESTS_PER_GPU=${TF_TESTS_PER_GPU:-4}
@@ -201,6 +190,7 @@ echo "HCU mode ${GPU_MODE}: cards ${DEVICE_LIST}, --local_test_jobs=${LOCAL_TEST
 
 HIPBLASLT_ENV_FILE="${DTK_DIR}/env.hipblaslt"
 if [[ -z "${HIPBLASLT_TENSILE_LIBPATH:-}" && -f "${HIPBLASLT_ENV_FILE}" ]]; then
+    # shellcheck source=/dev/null
     source "${HIPBLASLT_ENV_FILE}"
 fi
 HIPBLASLT_TEST_ENV_ARGS=()
@@ -235,35 +225,13 @@ TESTLOG_DIR="${ARTIFACTS_DIR}/testlogs"
 BAZEL_LOG="${ARTIFACTS_DIR}/bazel-$(date +%Y%m%d-%H%M%S).log"
 mkdir -p "${PROFLOG_DIR}"
 
-collect_failed_test_logs() {
-    local log="$1"
-    local dest="$2"
-    local target rel
-    [[ -f "${log}" && -d bazel-testlogs ]] || return 0
-    {
-        # "FAIL: //pkg:target (see ...test.log)" and "//pkg:target FAILED in 3 out of 3"
-        sed -e 's/\x1b\[[0-9;]*m//g' "${log}" \
-            | grep -oE '^(FAIL|TIMEOUT|FLAKY|INCOMPLETE): //[^ ]+' | sed -e 's/^[A-Z]*: //'
-        sed -e 's/\x1b\[[0-9;]*m//g' "${log}" \
-            | awk '/^\/\// && /(FAILED|TIMEOUT|FLAKY|INCOMPLETE|NO STATUS)/ {print $1}'
-    } | sed -e 's/(.*//' | sort -u | while read -r target; do
-        rel="${target#//}"
-        rel="${rel/:/\/}"
-        if [[ -n "${target}" && "${target}" == //* && -e "bazel-testlogs/${rel}" ]]; then
-            mkdir -p "${dest}/${rel}"
-            cp -a "bazel-testlogs/${rel}/." "${dest}/${rel}/" 2>/dev/null || true
-            echo "collected test log: ${dest}/${rel}"
-        fi
-    done
-}
-
 # Don't abort before the test XMLs are collected.
 set +e
 
 bazel --bazelrc=build/rocm/rocm.bazelrc "${COMMAND_ARGS[@]}" \
     --config=rocm \
     --config="${HCU_CODEGEN_CONFIG}" \
-    $OVERRIDE_XLA_REPO \
+    "${OVERRIDE_XLA_REPO[@]}" \
     --repo_env=ROCM_PATH="${DTK_DIR}" \
     --action_env=ROCM_PATH="${DTK_DIR}" \
     --test_env=ROCM_PATH="${DTK_DIR}" \
@@ -307,7 +275,7 @@ bazel_retval=${PIPESTATUS[0]}
 
 set -e
 
-collect_failed_test_logs "${BAZEL_LOG}" "${TESTLOG_DIR}"
+bash "${HCU_UTILS_SCRIPT}" collect_failed_test_logs "${BAZEL_LOG}" "${TESTLOG_DIR}"
 
 if ((BUILD_ONLY)); then
     echo "build only: no test XML files to collect."

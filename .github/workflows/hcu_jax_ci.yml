@@ -58,7 +58,7 @@ jobs:
 
       - name: Stage the HCU JAX CI script into jax-das
         run: |
-          cp xla-das/build_tools/hcu/run_jax_ci.sh jax-das/ci/
+          cp xla-das/build_tools/hcu/run_jax_ci.sh xla-das/build_tools/hcu/hcu_utils.sh jax-das/ci/
 
       - name: Build JAX [single_gpu]
         timeout-minutes: 240
@@ -118,7 +118,7 @@ jobs:
 
       - name: Stage the HCU JAX CI script into jax-das
         run: |
-          cp xla-das/build_tools/hcu/run_jax_ci.sh jax-das/ci/
+          cp xla-das/build_tools/hcu/run_jax_ci.sh xla-das/build_tools/hcu/hcu_utils.sh jax-das/ci/
 
       - name: Test JAX [single_gpu]
         working-directory: jax-das

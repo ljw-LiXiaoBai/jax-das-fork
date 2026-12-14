@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 # Usage:
 #   build_tools/hcu/run_xla_full_ci.sh --config=hcu --config=ci_single_gpu [extra bazel flags...]
@@ -42,10 +43,6 @@ EXCLUDED_TESTS=(
     "GpuHloScheduleParameterizedTest/*"
 # Tiling params not support on rocm for too large shard memory using
     "TritonFusionNumericsVerifierTestSuite/TritonFusionNumericsVerifierTest.VerifyMultipleNestedFusionNumerics/*"
-# HCU not support libprofiler sdk now
-    "HloOpProfilerTest.*"
-    "MatmulPerfTableGenTest.ProfilesSmallMatmul"
-    "CommandBufferProfilingTestSuite/CommandBufferProfilingTest.*"
 # HCU Triton backend cannot legalize the f8e5m2->f32 upcast
     "DotTestTestSuite/DotTest.IsTritonSupportedExecutesCorrectlyForDot/f8e5m2_dot"
 # Align with rocm upstream excluded tests
@@ -60,7 +57,18 @@ EXCLUDED_TESTS=(
     "StreamExecutorGpuClientTest.NumaNode"
 )
 
-TAG_FILTERS=$(bash "${SCRIPT_DIR}/hcu_tag_filters.sh")
+HCU_PROFILER_ENABLED=0
+if bash "${SCRIPT_DIR}/hcu_utils.sh" profiler_supported "${DTK_DIR}"; then
+    HCU_PROFILER_ENABLED=1
+else
+    EXCLUDED_TESTS+=(
+        "HloOpProfilerTest.*"
+        "MatmulPerfTableGenTest.ProfilesSmallMatmul"
+        "CommandBufferProfilingTestSuite/CommandBufferProfilingTest.*"
+    )
+fi
+
+TAG_FILTERS=$(HCU_PROFILER_ENABLED="${HCU_PROFILER_ENABLED}" bash "${SCRIPT_DIR}/hcu_tag_filters.sh")
 
 TARGET_SET_ARGS=()
 PASSTHROUGH_ARGS=()
@@ -138,6 +146,7 @@ cd "${WORKSPACE_DIR}"
 
 HIPBLASLT_ENV_FILE="${DTK_DIR}/env.hipblaslt"
 if [[ -z "${HIPBLASLT_TENSILE_LIBPATH:-}" && -f "${HIPBLASLT_ENV_FILE}" ]]; then
+    # shellcheck source=/dev/null
     source "${HIPBLASLT_ENV_FILE}"
 fi
 HIPBLASLT_TEST_ENV_ARGS=()
@@ -145,51 +154,15 @@ if [[ -n "${HIPBLASLT_TENSILE_LIBPATH:-}" ]]; then
     HIPBLASLT_TEST_ENV_ARGS+=("--test_env=HIPBLASLT_TENSILE_LIBPATH=${HIPBLASLT_TENSILE_LIBPATH}")
 fi
 
-# Ids resolve inside the container and HIP ignores unusable ones, so probe each id alone.
-verify_device_ids() {
-    local id count
-    local -a dropped=()
-    VERIFIED_DEVICES=""
-    for id in "$@"; do
-        count=$(ROCR_VISIBLE_DEVICES="${id}" "${ROCMINFO}" 2>/dev/null \
-            | grep -c "Name: *gfx" || true)
-        [[ "${count}" =~ ^[0-9]+$ ]] || count=0
-        if ((count > 0)); then
-            VERIFIED_DEVICES+="${VERIFIED_DEVICES:+ }${id}"
-        else
-            dropped+=("${id}")
-        fi
-    done
-    DROPPED_DEVICES=("${dropped[@]+"${dropped[@]}"}")
-}
-
 ALLOCATED_DEVICES=""
 DEVICE_COUNT=0
 ROCMINFO="${ROCMINFO:-${DTK_DIR}/bin/rocminfo}"
 if [[ -n "${HIP_VISIBLE_DEVICES:-}" ]]; then
-    # HIP wants "2,3", CIsmi and k8s may print "2 3"; accept both.
-    ALLOCATED_DEVICES=$(printf '%s\n' "${HIP_VISIBLE_DEVICES}" | tr -s ',[:space:]' ' ' \
-        | sed -e 's/^ *//' -e 's/ *$//')
-    if [[ -x "${ROCMINFO}" ]]; then
-        # shellcheck disable=SC2086 # word splitting is the point
-        verify_device_ids ${ALLOCATED_DEVICES}
-        if ((${#DROPPED_DEVICES[@]})); then
-            echo "WARNING: ${ROCMINFO} cannot enumerate card(s) ${DROPPED_DEVICES[*]} of" \
-                 "HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES}." >&2
-            echo "         ids resolve inside the container, check the scheduler's assignment; dropping them." >&2
-            if [[ -z "${VERIFIED_DEVICES}" ]]; then
-                echo "ERROR: none of the requested cards is usable in this container." >&2
-                exit 1
-            fi
-            ALLOCATED_DEVICES="${VERIFIED_DEVICES}"
-        fi
-    fi
+    ALLOCATED_DEVICES=$(bash "${SCRIPT_DIR}/hcu_utils.sh" verify_devices \
+        "${ROCMINFO}" "${HIP_VISIBLE_DEVICES}")
     DEVICE_COUNT=$(printf '%s\n' "${ALLOCATED_DEVICES}" | wc -w | tr -d ' ')
 else
-    if [[ -x "${ROCMINFO}" ]]; then
-        DEVICE_COUNT=$("${ROCMINFO}" | grep -c "Name: *gfx" || true)
-        [[ "${DEVICE_COUNT}" =~ ^[0-9]+$ ]] || DEVICE_COUNT=0
-    fi
+    DEVICE_COUNT=$(bash "${SCRIPT_DIR}/hcu_utils.sh" count_devices "${ROCMINFO}")
 fi
 
 if [[ -z "${LOCAL_TEST_JOBS:-}" ]]; then
@@ -214,28 +187,6 @@ fi
 
 # Keep this run's console output and the failed tests' logs for the artifacts.
 BAZEL_LOG="${ARTIFACTS_DIR}/bazel-$(date +%Y%m%d-%H%M%S).log"
-
-collect_failed_test_logs() {
-    local log="$1"
-    local dest="$2"
-    local target rel
-    [[ -f "${log}" && -d bazel-testlogs ]] || return 0
-    {
-        # "FAIL: //pkg:target (see ...test.log)" and "//pkg:target FAILED in 3 out of 3"
-        sed -e 's/\x1b\[[0-9;]*m//g' "${log}" \
-            | grep -oE '^(FAIL|TIMEOUT|FLAKY|INCOMPLETE): //[^ ]+' | sed -e 's/^[A-Z]*: //'
-        sed -e 's/\x1b\[[0-9;]*m//g' "${log}" \
-            | awk '/^\/\// && /(FAILED|TIMEOUT|FLAKY|INCOMPLETE|NO STATUS)/ {print $1}'
-    } | sed -e 's/(.*//' | sort -u | while read -r target; do
-        rel="${target#//}"
-        rel="${rel/:/\/}"
-        if [[ -n "${target}" && "${target}" == //* && -e "bazel-testlogs/${rel}" ]]; then
-            mkdir -p "${dest}/${rel}"
-            cp -a "bazel-testlogs/${rel}/." "${dest}/${rel}/" 2>/dev/null || true
-            echo "collected test log: ${dest}/${rel}"
-        fi
-    done
-}
 
 set +e
 bazel --bazelrc="${SCRIPT_DIR}/hcu_xla.bazelrc" "${COMMAND_ARGS[@]}" \
@@ -264,6 +215,6 @@ bazel --bazelrc="${SCRIPT_DIR}/hcu_xla.bazelrc" "${COMMAND_ARGS[@]}" \
 BAZEL_RETVAL=${PIPESTATUS[0]}
 set -e
 
-collect_failed_test_logs "${BAZEL_LOG}" "${TESTLOG_DIR}"
+bash "${SCRIPT_DIR}/hcu_utils.sh" collect_failed_test_logs "${BAZEL_LOG}" "${TESTLOG_DIR}"
 
 exit "${BAZEL_RETVAL}"

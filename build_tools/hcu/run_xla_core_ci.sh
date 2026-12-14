@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 
 set -ex
 
 SCRIPT_DIR=$(realpath "$(dirname "$0")")
-WORKSPACE_DIR=$(realpath "${SCRIPT_DIR}/../..")
 CI_BUILD_SCRIPT="${SCRIPT_DIR}/run_xla_full_ci.sh"
+DTK_DIR="${DTK_DIR:-/opt/dtk}"
+HCU_PROFILER_ENABLED=0
+if bash "${SCRIPT_DIR}/hcu_utils.sh" profiler_supported "${DTK_DIR}"; then
+    HCU_PROFILER_ENABLED=1
+fi
 
 # ---------------------------------------------------------------------------
 # Tier 1 -- GPU compiler / HLO pass tests.
@@ -164,6 +169,12 @@ CORE_TARGETS=(
     "${TIER_PJRT[@]}"
 )
 
+if [[ "${HCU_PROFILER_ENABLED}" == 1 ]]; then
+    CORE_TARGETS+=(
+        //xla/backends/profiler/gpu:rocm_collector_test
+        //xla/backends/profiler/gpu:rocm_tracer_test_amdgpu_any
+    )
+fi
 
 bash "${CI_BUILD_SCRIPT}" \
     --config=hcu \
