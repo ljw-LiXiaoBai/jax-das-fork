@@ -1,4 +1,5 @@
 # Copyright 2026 The OpenXLA Authors. All Rights Reserved.
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,11 +14,10 @@
 # limitations under the License.
 # ==============================================================================
 
-# Modified by Hygon Information Technology Co., Ltd., 2026.
-
 load("@bazel_skylib//lib:selects.bzl", "selects")
 load(
     "@local_config_rocm//rocm:build_defs.bzl",
+    "if_hcu_profiler_enabled",
     "if_rocm_is_configured",
 )
 load(
@@ -712,7 +712,9 @@ cc_library(
         "@com_google_absl//absl/strings:string_view",
         "@com_google_protobuf//:protobuf",
     ] + select({
-        ":use_hcu": [],
+        ":use_hcu": if_hcu_profiler_enabled([
+            "//xla/backends/profiler/gpu:device_tracer",
+        ]),
         "//conditions:default": [
             "//xla/backends/profiler/gpu:device_tracer",  # To register the GPU Tracers with the GPU Plugin.
         ],

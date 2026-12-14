@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,6 +23,7 @@ limitations under the License.
 #include <cstdint>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include "absl/container/flat_hash_set.h"
@@ -35,6 +40,35 @@ namespace test {
 
 using tsl::profiler::FindOrAddMutablePlaneWithName;
 using tsl::profiler::XSpace;
+
+namespace {
+
+void AddKernelPair(RocmTraceCollectorImpl* collector, uint32_t device_id,
+                   uint64_t correlation_id, absl::string_view name) {
+  RocmTracerEvent api;
+  api.type = RocmTracerEventType::Kernel;
+  api.source = RocmTracerEventSource::ApiCallback;
+  api.domain = RocmTracerEventDomain::HIP_API;
+  api.name = std::string(name);
+  api.correlation_id = correlation_id;
+  api.thread_id = 7;
+  api.kernel_info = KernelDetails{};
+  collector->AddEvent(std::move(api), /*is_auxiliary=*/false);
+
+  RocmTracerEvent activity;
+  activity.type = RocmTracerEventType::Kernel;
+  activity.source = RocmTracerEventSource::Activity;
+  activity.domain = RocmTracerEventDomain::HIP_OPS;
+  activity.name = std::string(name);
+  activity.correlation_id = correlation_id;
+  activity.device_id = device_id;
+  activity.stream_id = 1;
+  activity.start_time_ns = 3000;
+  activity.end_time_ns = 4000;
+  collector->AddEvent(std::move(activity), /*is_auxiliary=*/false);
+}
+
+}  // namespace
 
 TEST(RocmCollectorTest, ToXStatDecomposesDispatchGroupMemory) {
   KernelDetails kernel_info{};
@@ -123,6 +157,54 @@ TEST(RocmCollectorTest, TestAddKernelEventAndExport) {
   EXPECT_EQ(event.duration_ps(), (kEndTimeNs - kStartTimeNs) * 1000);
   EXPECT_EQ(gpu_plane->event_metadata().at(event.metadata_id()).name(),
             "test_rocm_kernel");
+}
+
+TEST(RocmCollectorTest, AgentHandlesKeepIdleFirstGpuAndDropInvalidId) {
+  RocmTraceCollectorOptions options;
+  options.max_callback_api_events = 100;
+  options.max_activity_api_events = 100;
+  options.max_annotation_strings = 100;
+  options.num_gpus = 2;
+  RocmTraceCollectorImpl collector(options, 1000, 2000);
+
+  std::vector<rocprofiler_agent_v0_t> agents(2);
+  agents[0].id.handle = 100;
+  agents[1].id.handle = 101;
+  collector.SetGpuAgents(std::move(agents));
+  AddKernelPair(&collector, 101, 1, "valid_kernel");
+  AddKernelPair(&collector, RocmTracerEvent::kInvalidDeviceId, 2,
+                "invalid_kernel");
+  collector.Flush();
+
+  XSpace space;
+  collector.Export(&space);
+  const auto* first = FindOrAddMutablePlaneWithName(&space, "/device:GPU:0");
+  const auto* second = FindOrAddMutablePlaneWithName(&space, "/device:GPU:1");
+  int first_events = 0;
+  int second_events = 0;
+  for (const auto& line : first->lines()) first_events += line.events_size();
+  for (const auto& line : second->lines()) second_events += line.events_size();
+  EXPECT_EQ(first_events, 0);
+  EXPECT_EQ(second_events, 1);
+}
+
+TEST(RocmCollectorTest, InvalidIdDoesNotSeedFallbackDeviceOffset) {
+  RocmTraceCollectorOptions options;
+  options.max_callback_api_events = 100;
+  options.max_activity_api_events = 100;
+  options.max_annotation_strings = 100;
+  options.num_gpus = 1;
+  RocmTraceCollectorImpl collector(options, 1000, 2000);
+  AddKernelPair(&collector, RocmTracerEvent::kInvalidDeviceId, 1,
+                "invalid_kernel");
+  collector.Flush();
+
+  XSpace space;
+  collector.Export(&space);
+  const auto* plane = FindOrAddMutablePlaneWithName(&space, "/device:GPU:0");
+  int event_count = 0;
+  for (const auto& line : plane->lines()) event_count += line.events_size();
+  EXPECT_EQ(event_count, 0);
 }
 
 // Regression test for the .front()-only iteration bug in

@@ -16,7 +16,7 @@
 # Modified by Hygon Information Technology Co., Ltd., 2026.
 
 load("@local_config_cuda//cuda:build_defs.bzl", "cuda_library")
-load("@local_config_rocm//rocm:build_defs.bzl", "if_rocm_is_configured")
+load("@local_config_rocm//rocm:build_defs.bzl", "if_hcu_profiler_enabled", "if_rocm_is_configured")
 load("//xla:xla.default.bzl", "xla_cc_test")
 load("//xla/tests:build_defs.bzl", "xla_test")
 load(
@@ -36,14 +36,15 @@ package(
     default_visibility = internal_visibility(["//xla:internal"]),
 )
 
-# HCU not support rocprofiler sdk now, cant use device_tracer_rocm
 cc_library(
     name = "device_tracer",
     visibility = ["//visibility:public"],
     deps =
         if_cuda_is_configured([
             ":device_tracer_cuda",
-        ]),
+        ]) + if_rocm_is_configured(if_hcu_profiler_enabled([
+            ":device_tracer_rocm",
+        ])),
 )
 
 cc_library(
@@ -645,6 +646,7 @@ xla_cc_test(
     srcs = ["rocm_collector_test.cc"],
     tags = [
         "gpu",
+        "requires-gpu-rocm",
         "rocm-only",
         "skip_rocprofiler_sdk",
     ] + if_google([
