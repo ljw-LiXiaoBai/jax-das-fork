@@ -7,47 +7,45 @@
 # Repositories variables consumed below:
 #   HCU_IMAGE_REGISTRY              registry serving the HCU DTK image, "<registry>"
 #   HCU_DTK_VERSION                 optional, default set to 26.10. Selects the DTK image tag.
-#   HCU_VISIBLE_DEVICES             optional, cards the runner may use, default 0-7
+#   HCU_CORE_VISIBLE_DEVICES        optional, cards for the four-card core runner, default 0-3
 
 name: HCU XLA Core CI
 permissions:
   contents: read
 on:
-  pull_request_target:
-    branches:
-      - main
-      - dev
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "xla/**"
-      - "third_party/gpus/**"
-      - "third_party/llvm/**"
-      - "third_party/triton/**"
-      - "build_tools/hcu/**"
-      - "BUILD.bazel"
-      - "MODULE.bazel"
-      - "WORKSPACE"
-      - ".bazelrc"
-      - ".github/workflows/hcu_xla_core_ci.yml"
-  workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  workflow_call:
+    inputs:
+      checkout_ref:
+        required: true
+        type: string
+      expected_sha:
+        required: true
+        type: string
 
 jobs:
-  manual_approval:
-    name: Manual Approval for Core CI
-    runs-on: ubuntu-latest
-    environment: ci-protection
-    if: ${{ github.event_name == 'pull_request_target' }}
-    steps:
-      - run: echo "Waiting for approval..."
-
   build:
     name: Build XLA
-    needs: [manual_approval]
-    if: ${{ !cancelled() && (needs.manual_approval.result == 'success' || needs.manual_approval.result == 'skipped') }}
+    if: >-
+      !cancelled() &&
+      github.repository == 'HYGON-AI/xla-das' &&
+      github.event_name == 'workflow_dispatch' &&
+      (
+        (
+          startsWith(inputs.checkout_ref, 'refs/pull/') &&
+          github.workflow_ref == 'HYGON-AI/xla-das/.github/workflows/hcu_ci.yml@refs/heads/main' &&
+          github.actor == 'hygon-jxt-ci-gate[bot]' &&
+          github.run_attempt == '1'
+        ) ||
+        (
+          !startsWith(inputs.checkout_ref, 'refs/pull/') &&
+          (
+            github.workflow_ref == 'HYGON-AI/xla-das/.github/workflows/hcu_ci.yml@refs/heads/main' ||
+            github.workflow_ref == 'HYGON-AI/xla-das/.github/workflows/hcu_ci.yml@refs/heads/dev' ||
+            github.workflow_ref == 'HYGON-AI/xla-das/.github/workflows/hcu_ci.yml@refs/heads/develop' ||
+            startsWith(github.workflow_ref, 'HYGON-AI/xla-das/.github/workflows/hcu_ci.yml@refs/heads/release/')
+          )
+        )
+      )
     runs-on: hygon-build
     timeout-minutes: 90
     env:
@@ -60,11 +58,34 @@ jobs:
         shell: bash
     steps:
       - name: Checking out xla-das
+        id: checkout_xla
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ github.event.pull_request.number && format('refs/pull/{0}/head', github.event.pull_request.number) || github.sha }}
+          ref: ${{ inputs.checkout_ref || github.sha }}
           path: xla-das
           persist-credentials: false
+
+      - name: Verify checked-out commit SHA and attempt
+        id: verify_checkout
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          CHECKOUT_REF: ${{ inputs.checkout_ref }}
+        run: |
+          if [[ "${CHECKOUT_REF}" == refs/pull/* && "${GITHUB_RUN_ATTEMPT:-1}" != "1" ]]; then
+            echo "ERROR: Manual job re-run is disabled for PRs; please comment /rerun-hcu." >&2
+            rm -rf xla-das
+            exit 1
+          fi
+          if ! actual="$(git -C xla-das rev-parse HEAD)"; then
+            echo "ERROR: failed to resolve checked-out commit SHA." >&2
+            rm -rf xla-das
+            exit 1
+          fi
+          if [[ ! "${EXPECTED_SHA}" =~ ^[0-9a-f]{40}$ || "${actual}" != "${EXPECTED_SHA}" ]]; then
+            echo "ERROR: checked out ${actual}, expected ${EXPECTED_SHA}" >&2
+            rm -rf xla-das
+            exit 1
+          fi
 
       - name: Install HCU LLVM, bazelisk and node
         working-directory: xla-das
@@ -78,14 +99,35 @@ jobs:
 
   test:
     name: Run XLA Core Test
-    needs: [build, manual_approval]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.manual_approval.result == 'success' || needs.manual_approval.result == 'skipped') }}
+    needs: [build]
+    if: >-
+      !cancelled() &&
+      needs.build.result == 'success' &&
+      github.repository == 'HYGON-AI/xla-das' &&
+      github.event_name == 'workflow_dispatch' &&
+      (
+        (
+          startsWith(inputs.checkout_ref, 'refs/pull/') &&
+          github.workflow_ref == 'HYGON-AI/xla-das/.github/workflows/hcu_ci.yml@refs/heads/main' &&
+          github.actor == 'hygon-jxt-ci-gate[bot]' &&
+          github.run_attempt == '1'
+        ) ||
+        (
+          !startsWith(inputs.checkout_ref, 'refs/pull/') &&
+          (
+            github.workflow_ref == 'HYGON-AI/xla-das/.github/workflows/hcu_ci.yml@refs/heads/main' ||
+            github.workflow_ref == 'HYGON-AI/xla-das/.github/workflows/hcu_ci.yml@refs/heads/dev' ||
+            github.workflow_ref == 'HYGON-AI/xla-das/.github/workflows/hcu_ci.yml@refs/heads/develop' ||
+            startsWith(github.workflow_ref, 'HYGON-AI/xla-das/.github/workflows/hcu_ci.yml@refs/heads/release/')
+          )
+        )
+      )
     runs-on: hygon-bw1100-4card
     timeout-minutes: 60
     env:
       DTK_VERSION: ${{ vars.HCU_DTK_VERSION || '26.10' }}
       RESOURCE_SERVER_URL: ${{ vars.RESOURCE_SERVER_URL }}
-      HIP_VISIBLE_DEVICES: ${{ vars.HCU_VISIBLE_DEVICES || '0,1,2,3,4,5,6,7' }}
+      HIP_VISIBLE_DEVICES: ${{ vars.HCU_CORE_VISIBLE_DEVICES || '0,1,2,3' }}
     container:
       image: ${{ vars.HCU_IMAGE_REGISTRY }}/hcu/base/dtk:${{ vars.HCU_DTK_VERSION || '26.10' }}-rockylinux8.6-py3.12
     defaults:
@@ -93,11 +135,34 @@ jobs:
         shell: bash
     steps:
       - name: Checking out xla-das
+        id: checkout_xla
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ github.event.pull_request.number && format('refs/pull/{0}/head', github.event.pull_request.number) || github.sha }}
+          ref: ${{ inputs.checkout_ref || github.sha }}
           path: xla-das
           persist-credentials: false
+
+      - name: Verify checked-out commit SHA and attempt
+        id: verify_checkout
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          CHECKOUT_REF: ${{ inputs.checkout_ref }}
+        run: |
+          if [[ "${CHECKOUT_REF}" == refs/pull/* && "${GITHUB_RUN_ATTEMPT:-1}" != "1" ]]; then
+            echo "ERROR: Manual job re-run is disabled for PRs; please comment /rerun-hcu." >&2
+            rm -rf xla-das
+            exit 1
+          fi
+          if ! actual="$(git -C xla-das rev-parse HEAD)"; then
+            echo "ERROR: failed to resolve checked-out commit SHA." >&2
+            rm -rf xla-das
+            exit 1
+          fi
+          if [[ ! "${EXPECTED_SHA}" =~ ^[0-9a-f]{40}$ || "${actual}" != "${EXPECTED_SHA}" ]]; then
+            echo "ERROR: checked out ${actual}, expected ${EXPECTED_SHA}" >&2
+            rm -rf xla-das
+            exit 1
+          fi
 
       - name: Install HCU LLVM, bazelisk and node
         working-directory: xla-das
@@ -113,10 +178,10 @@ jobs:
         working-directory: xla-das
         run: |
           source /opt/dtk/env.sh
-          bash build_tools/hcu/run_xla_core_ci.sh --test --local_test_jobs=4
+          bash build_tools/hcu/run_xla_core_ci.sh --test
 
       - name: Upload XLA test artifacts
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.checkout_xla.outcome == 'success' && steps.verify_checkout.outcome == 'success' }}
         continue-on-error: true
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

@@ -1,0 +1,15 @@
+/.github/CODEOWNERS @HYGON-AI/xla-maintainers
+/.github/workflows/ @HYGON-AI/xla-maintainers
+/build_tools/hcu/ @HYGON-AI/xla-maintainers
+/third_party/gpus/ @HYGON-AI/xla-maintainers
+/third_party/llvm/ @HYGON-AI/xla-maintainers
+/third_party/triton/ @HYGON-AI/xla-maintainers
+/WORKSPACE* @HYGON-AI/xla-maintainers
+/workspace*.bzl @HYGON-AI/xla-maintainers
+/MODULE.bazel* @HYGON-AI/xla-maintainers
+/.bazelrc* @HYGON-AI/xla-maintainers
+/*.bazelrc @HYGON-AI/xla-maintainers
+/.bazelversion @HYGON-AI/xla-maintainers
+/bazel_downloader.cfg @HYGON-AI/xla-maintainers
+/requirements_lock_*.txt @HYGON-AI/xla-maintainers
+/BUILD.bazel @HYGON-AI/xla-maintainers

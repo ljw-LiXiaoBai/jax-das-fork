@@ -362,6 +362,36 @@ ENTRY AddDotsFunc {
   EXPECT_EQ(blas_lt->GetMatmulPlanCacheSize(), 1);
 }
 
+TEST_F(GpuBlasLtMatmulThunkTest, LargeBatchedFp8ReservesScaleWorkspace) {
+  constexpr absl::string_view hlo = R"(
+HloModule BatchedFp8Workspace
+
+ENTRY test {
+  lhs = f8e4m3fn[262145,16,16] parameter(0)
+  rhs = f8e4m3fn[262145,16,16] parameter(1)
+  scale = f32[] constant(1)
+  ROOT out = f32[262145,16,16] custom-call(lhs, rhs, scale, scale),
+    custom_call_target="__cublas$lt$matmul$f8",
+    backend_config={"gemm_backend_config":{
+      "alpha_real":1,"scale_mode":1,
+      "dot_dimension_numbers":{
+        "lhs_contracting_dimensions":["2"],"rhs_contracting_dimensions":["2"],
+        "lhs_batch_dimensions":["0"],"rhs_batch_dimensions":["0"]
+      }
+    }}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  se::GpuComputeCapability target(se::RocmComputeCapability("gfx92a"));
+  GemmRewriter pass(target, se::SemanticVersion{6, 0, 0});
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  ASSERT_TRUE(changed);
+  const auto* call = module->entry_computation()->root_instruction()->operand(0);
+  ASSERT_TRUE(IsCublasLtMatmulF8(*call));
+  constexpr int64_t kAlignedScaleBytes = 4 * 1024 * 1024 + 256;
+  EXPECT_EQ(call->shape().tuple_shapes(1).dimensions(0),
+            GemmConfig::kDefaultWorkspace + kAlignedScaleBytes);
+}
+
 TEST_F(GpuBlasLtMatmulThunkTest, BatchedFp8WithoutAutotune) {
   const auto* rocm_cc = gpu_comp().rocm_compute_capability();
   if (rocm_cc == nullptr || rocm_cc->gfx_version() != "gfx92a") {
@@ -453,7 +483,7 @@ struct MockBlasLt : public se::gpu::BlasLt {
 struct MockMatmulPlan : public se::gpu::BlasLt::MatmulPlan {
   absl::StatusOr<std::vector<se::gpu::BlasLt::MatmulAlgorithm>> GetAlgorithms(
       size_t max_algorithm_count, size_t max_workspace_size) const override {
-    se::gpu::BlasLt::MatmulAlgorithm algo;
+    se::gpu::BlasLt::MatmulAlgorithm algo{};
     return std::vector<se::gpu::BlasLt::MatmulAlgorithm>{algo};
   }
 
@@ -468,6 +498,27 @@ struct MockMatmulPlan : public se::gpu::BlasLt::MatmulPlan {
   }
   ~MockMatmulPlan() override = default;
 };
+
+TEST(BlasLtAlgorithmCacheTest, RetriesFailedSelectionAfterRefresh) {
+  struct Plan : MockMatmulPlan {
+    absl::Status SetAlgorithm(const se::gpu::BlasLt::MatmulAlgorithm&) override {
+      ++attempts;
+      if (fail) return absl::InternalError("Algorithm selection failed");
+      return absl::OkStatus();
+    }
+    int attempts = 0;
+    bool fail = false;
+  } plan;
+
+  ASSERT_OK(plan.SetCachedAlgorithm(0, 1, 0));
+  plan.fail = true;
+  EXPECT_FALSE(plan.SetCachedAlgorithm(0, 1, 256).ok());
+  plan.fail = false;
+  ASSERT_OK(plan.SetCachedAlgorithm(0, 1, 256));
+  EXPECT_EQ(plan.attempts, 3);
+  ASSERT_OK(plan.SetCachedAlgorithm(0, 1, 256));
+  EXPECT_EQ(plan.attempts, 3);
+}
 
 TEST_F(GpuBlasLtMatmulThunkTest, CacheUnitTest) {
   auto thread_func = [&](MockBlasLt* blas_lt, const std::string& key,

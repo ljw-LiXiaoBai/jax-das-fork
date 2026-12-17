@@ -24,14 +24,9 @@ class HCU_Mfma_IntrOp<string mnemonic, list<Trait> traits = []> :
 
 def ROCDL_mmac_f32_16x16x8tf32     : HCU_Mfma_IntrOp<"mmac.f32.16x16x8.tf32">;
 def ROCDL_mmac_f32_16x16x4f32       : HCU_Mfma_IntrOp<"mmac.16x16x4.f32">;
-def ROCDL_mmac_f64_16x16x4f64       : HCU_Mfma_IntrOp<"mmac.16x16x4.f64">;
 def ROCDL_mmac_f32_16x16x8f32       : HCU_Mfma_IntrOp<"mmac.16x16x8.f32">;
 def ROCDL_mmac_f32_16x16x16f16      : HCU_Mfma_IntrOp<"mmac.f32.16x16x16.f16">;
-def ROCDL_mmac_f16_16x16x16f16      : HCU_Mfma_IntrOp<"mmac.16x16x16.f16">;
-def ROCDL_mmac_bf16_16x16x16f16     : HCU_Mfma_IntrOp<"mmac.bf16.16x16x16.f16">;
 def ROCDL_mmac_f32_16x16x16bf16     : HCU_Mfma_IntrOp<"mmac.f32.16x16x16.bf16">;
-def ROCDL_mmac_f16_16x16x16bf16     : HCU_Mfma_IntrOp<"mmac.f16.16x16x16.bf16">;
-def ROCDL_mmac_bf16_16x16x16bf16    : HCU_Mfma_IntrOp<"mmac.16x16x16.bf16">;
 def ROCDL_mmac_i32_16x16x32i8       : HCU_Mfma_IntrOp<"mmac.i32.16x16x32.i8">;
 def ROCDL_mmac_i32_16x16x32u8       : HCU_Mfma_IntrOp<"mmac.i32.16x16x32.u8">;
 def ROCDL_mmac_f32_16x16x32_bf8_bf8 : HCU_Mfma_IntrOp<"mmac.f32.16x16x32.bf8.bf8">;
@@ -47,8 +42,31 @@ def ROCDL_mmac_f32_16x16x32_f8f6f4  : HCU_Mfma_IntrOp<"mmac.f32.16x16x32.f8f6f4"
 def ROCDL_mmac_f16_16x16x32_f8f6f4  : HCU_Mfma_IntrOp<"mmac.f16.16x16x32.f8f6f4">;
 def ROCDL_mmac_bf16_16x16x32_f8f6f4 : HCU_Mfma_IntrOp<"mmac.bf16.16x16x32.f8f6f4">;
 
+def ROCDL_mmac_f16_16x16x16f16      : HCU_Mfma_IntrOp<"mmac.16x16x16.f16">;
+def ROCDL_mmac_f16_16x16x16bf16    : HCU_Mfma_IntrOp<"mmac.f16.16x16x16.bf16">;
+def ROCDL_mmac_bf16_16x16x16f16    : HCU_Mfma_IntrOp<"mmac.bf16.16x16x16.f16">;
+def ROCDL_mmac_bf16_16x16x16bf16    : HCU_Mfma_IntrOp<"mmac.16x16x16.bf16">;
+def ROCDL_mmac_f64_16x16x4f64       : HCU_Mfma_IntrOp<"mmac.16x16x4.f64">;
+def ROCDL_mmac_i32_16x16x64i4       : HCU_Mfma_IntrOp<"mmac.i32.16x16x64.i4">;
+def ROCDL_mmac_i32_16x16x64u4       : HCU_Mfma_IntrOp<"mmac.i32.16x16x64.u4">;
+
 def ROCDL_mmac_scale_f32_16x16x32_f8f6f4  : HCU_Mfma_IntrOp<"mmac.scale.f32.16x16x32.f8f6f4">;
 def ROCDL_mmac_scale_f32_16x16x64_fp4     : HCU_Mfma_IntrOp<"mmac.scale.f32.16x16x64.fp4">;
+
+class ROCDL_DsScaleCopyIntrOp<string mnemonic, list<SideEffect> ldsEffects, list<Trait> traits = []> :
+  LLVM_IntrOpBase<ROCDL_Dialect, mnemonic,
+                  "hcu_" # !subst(".","_", mnemonic),
+                  [], [], traits, 0, 0, 0, 0, 0, 0, [2, 3, 4], ["opCtrl0", "offset0", "offset1"]>,
+  Arguments<(ins Arg<ROCDLBufferLDS, "", ldsEffects>:$ldsAddr,
+                  I32:$scaleAddr,
+                  I8Attr:$opCtrl0,
+                  I8Attr:$offset0,
+                  I8Attr:$offset1)> {
+  let assemblyFormat =
+    "$ldsAddr `,` $scaleAddr `,` $opCtrl0 `,` $offset0 `,` $offset1 attr-dict `:` type($ldsAddr)";
+}
+
+def ROCDL_ds_scale_copy_ds2buf : ROCDL_DsScaleCopyIntrOp<"ds.scale.copy.ds2buf", [MemRead, MemWrite]>;
 
 //===----------------------------------------------------------------------===//
 // HCU Matrix Load LDS intrinsics
@@ -85,6 +103,65 @@ def ROCDL_hcu_matrix_load_64X16_fp4 : HCU_MatrixLoadLDS_IntrOp<"matrix.load.64x1
 def ROCDL_hcu_matrix_load_128X16_b4 : HCU_MatrixLoadLDS_IntrOp<"matrix.load.128x16.b4">;
 def ROCDL_hcu_matrix_load_256X16_b4 : HCU_MatrixLoadLDS_IntrOp<"matrix.load.256x16.b4">;
 
+//===----------------------------------------------------------------------===//
+// HCU Matrix Store LDS (LDS -> GMEM)
+//===----------------------------------------------------------------------===//
+class HCU_MatrixStoreLDS_IntrOp<string mnemonic, list<Trait> traits = []> :
+  LLVM_IntrOpBase<ROCDL_Dialect, mnemonic,
+                  "hcu_" # !subst(".","_", mnemonic),
+                  [], [1], traits, 0, 0, 0, 0, 0, 0, [2, 3, 4, 5, 6],
+                  ["offset", "t", "r", "glc", "slc"]>,
+  Arguments<(ins LLVM_Type:$rsrc,
+                 LLVM_AnyPointer:$soffset,
+                 I32Attr:$offset,
+                 I1Attr:$t,
+                 I1Attr:$r,
+                 I1Attr:$glc,
+                 I1Attr:$slc)> {
+  let assemblyFormat = "$rsrc `,` $soffset `[` $offset `,` $t `,` $r `,` $glc `,` $slc `]` attr-dict `:` type($rsrc) `,` type($soffset)";
+}
+
+def ROCDL_hcu_matrix_store_128X16_b4_lds : HCU_MatrixStoreLDS_IntrOp<"matrix.store.128x16.b4.lds">;
+def ROCDL_hcu_matrix_store_64X16_b8_lds  : HCU_MatrixStoreLDS_IntrOp<"matrix.store.64x16.b8.lds">;
+def ROCDL_hcu_matrix_store_32X16_b16_lds : HCU_MatrixStoreLDS_IntrOp<"matrix.store.32x16.b16.lds">;
+def ROCDL_hcu_matrix_store_64X16_b6_lds  : HCU_MatrixStoreLDS_IntrOp<"matrix.store.64x16.b6.lds">;
+def ROCDL_hcu_matrix_store_16X16_b32_lds : HCU_MatrixStoreLDS_IntrOp<"matrix.store.16x16.b32.lds">;
+def ROCDL_hcu_matrix_store_pk_64X16_b4_lds : HCU_MatrixStoreLDS_IntrOp<"matrix.store.pk.64x16.b4.lds">;
+def ROCDL_hcu_matrix_store_64X32_b8_lds  : HCU_MatrixStoreLDS_IntrOp<"matrix.store.64x32.b8.lds">;
+def ROCDL_hcu_matrix_store_32X32_b16_lds : HCU_MatrixStoreLDS_IntrOp<"matrix.store.32x32.b16.lds">;
+def ROCDL_hcu_matrix_store_256X16_b4_lds : HCU_MatrixStoreLDS_IntrOp<"matrix.store.256x16.b4.lds">;
+def ROCDL_hcu_matrix_store_128X16_b8_lds : HCU_MatrixStoreLDS_IntrOp<"matrix.store.128x16.b8.lds">;
+def ROCDL_hcu_matrix_store_64X16_b16_lds : HCU_MatrixStoreLDS_IntrOp<"matrix.store.64x16.b16.lds">;
+
+//===----------------------------------------------------------------------===//
+// HCU Matrix Store VGPR (VGPR -> GMEM)
+//===----------------------------------------------------------------------===//
+class HCU_MatrixStoreVGPR_IntrOp<string mnemonic, list<Trait> traits = []> :
+  LLVM_IntrOpBase<ROCDL_Dialect, mnemonic,
+                  "hcu_" # !subst(".","_", mnemonic),
+                  [], [], traits, 0, 0, 0, 0, 0, 0, [2, 3, 4, 5, 6],
+                  ["offset", "t", "r", "glc", "slc"]>,
+  Arguments<(ins LLVM_Type:$vdata,
+                 LLVM_Type:$rsrc,
+                 I32Attr:$offset,
+                 I1Attr:$t,
+                 I1Attr:$r,
+                 I1Attr:$glc,
+                 I1Attr:$slc)> {
+  let assemblyFormat = "$vdata `,` $rsrc `[` $offset `,` $t `,` $r `,` $glc `,` $slc `]` attr-dict `:` type($vdata) `,` type($rsrc)";
+}
+
+def ROCDL_hcu_matrix_store_128X16_b4 : HCU_MatrixStoreVGPR_IntrOp<"matrix.store.128x16.b4">;
+def ROCDL_hcu_matrix_store_64X16_b8  : HCU_MatrixStoreVGPR_IntrOp<"matrix.store.64x16.b8">;
+def ROCDL_hcu_matrix_store_32X16_b16 : HCU_MatrixStoreVGPR_IntrOp<"matrix.store.32x16.b16">;
+def ROCDL_hcu_matrix_store_64X16_b6  : HCU_MatrixStoreVGPR_IntrOp<"matrix.store.64x16.b6">;
+def ROCDL_hcu_matrix_store_16X16_b32 : HCU_MatrixStoreVGPR_IntrOp<"matrix.store.16x16.b32">;
+def ROCDL_hcu_matrix_store_pk_64X16_b4 : HCU_MatrixStoreVGPR_IntrOp<"matrix.store.pk.64x16.b4">;
+def ROCDL_hcu_matrix_store_64X32_b8  : HCU_MatrixStoreVGPR_IntrOp<"matrix.store.64x32.b8">;
+def ROCDL_hcu_matrix_store_32X32_b16 : HCU_MatrixStoreVGPR_IntrOp<"matrix.store.32x32.b16">;
+def ROCDL_hcu_matrix_store_64X16_b16 : HCU_MatrixStoreVGPR_IntrOp<"matrix.store.64x16.b16">;
+def ROCDL_hcu_matrix_store_128X16_b8 : HCU_MatrixStoreVGPR_IntrOp<"matrix.store.128x16.b8">;
+def ROCDL_hcu_matrix_store_256X16_b4 : HCU_MatrixStoreVGPR_IntrOp<"matrix.store.256x16.b4">;
 
 // HCU DS Read Matrix Format intrinsics
 class HCU_DsReadMatrixFormat_IntrOp<string mnemonic, list<Trait> traits = []> :
@@ -105,6 +182,27 @@ def ROCDL_hcu_ds_read_matrix_format       : HCU_DsReadMatrixFormat_IntrOp<"ds.re
 def ROCDL_hcu_ds_read_matrix_trans_format : HCU_DsReadMatrixFormat_IntrOp<"ds.read.matrix.trans.format">;
 def ROCDL_hcu_ds_read_matrix_padbyte      : HCU_DsReadMatrixFormat_IntrOp<"ds.read.matrix.padbyte">;
 def ROCDL_hcu_ds_read_matrix_trans_padbyte: HCU_DsReadMatrixFormat_IntrOp<"ds.read.matrix.trans.padbyte">;
+
+
+
+// HCU DS Write Matrix Format (VGPR → LDS in MLS layout)
+class HCU_DsWriteMatrixFormat_IntrOp<string mnemonic, list<Trait> traits = []> :
+  LLVM_IntrOpBase<ROCDL_Dialect, mnemonic,
+                  "hcu_" # !subst(".","_", mnemonic),
+                  [], [0, 1], traits, 0, 0, 0, 0, 0, 0, [2, 3, 4, 5, 6, 7],
+                  ["offset", "element", "row", "col", "alt", "t"]>,
+  Arguments<(ins LLVM_AnyVector:$vdata,
+                 LLVM_AnyPointer:$soffset,
+                 I32Attr:$offset,
+                 I8Attr:$element,
+                 I8Attr:$row,
+                 I8Attr:$col,
+                 I8Attr:$alt,
+                 I1Attr:$t)> {
+  let assemblyFormat = "$vdata `,` $soffset `[` $offset `,` $element `,` $row `,` $col `,` $alt `,` $t `]` attr-dict `:` type($vdata) `,` type($soffset)";
+}
+
+def ROCDL_hcu_ds_write_matrix_format : HCU_DsWriteMatrixFormat_IntrOp<"ds.write.matrix.format">;
 
 
 
@@ -246,6 +344,205 @@ def ROCDL_HCUCvtBf16F32Op :
   }];
   let assemblyFormat = [{
     attr-dict $src `,` $clamp `[` $wordSel `]` `:` type($res)
+  }];
+}
+
+//===----------------------------------------------------------------------===//
+// CVT_SCALE packed definitions (gfx946)
+// Scale data is E8M0 bytes in an i32; scaleSel picks byte [0..3].
+// opSel/srcLoHiSel: 0 = low half, 1 = high half.
+// Available since gfx946. Maps to llvm.hcu.cvt.scale.pk.*
+
+// packed fp8 × E8M0(scale) → packed f16
+def ROCDL_HCUCvtScalePkF16Fp8Op :
+    ROCDL_HCU_IntrOp<"cvt.scale.pk.f16.fp8", [], [], [Pure], 1,
+                     /*requiresAccessGroup=*/0, /*requiresAliasAnalysis=*/0,
+                     /*immArgPositions=*/[2, 3, 4],
+                     /*immArgAttrNames=*/["srcLoHiSel", "clamp", "scaleSel"]>,
+    Arguments<(ins I32:$src, I32:$scale, I1Attr:$srcLoHiSel, I1Attr:$clamp,
+                   I32Attr:$scaleSel)> {
+  let results = (outs ROCDL_V2F16Type:$res);
+  let summary = "Scaled convert packed fp8 to packed f16";
+  let assemblyFormat = [{
+    attr-dict $src `[` $srcLoHiSel `]` `,` $scale `[` $scaleSel `]` `,` $clamp
+      `:` type($res)
+  }];
+}
+
+// packed bf8 × E8M0(scale) → packed f16
+def ROCDL_HCUCvtScalePkF16Bf8Op :
+    ROCDL_HCU_IntrOp<"cvt.scale.pk.f16.bf8", [], [], [Pure], 1,
+                     /*requiresAccessGroup=*/0, /*requiresAliasAnalysis=*/0,
+                     /*immArgPositions=*/[2, 3, 4],
+                     /*immArgAttrNames=*/["srcLoHiSel", "clamp", "scaleSel"]>,
+    Arguments<(ins I32:$src, I32:$scale, I1Attr:$srcLoHiSel, I1Attr:$clamp,
+                   I32Attr:$scaleSel)> {
+  let results = (outs ROCDL_V2F16Type:$res);
+  let summary = "Scaled convert packed bf8 to packed f16";
+  let assemblyFormat = [{
+    attr-dict $src `[` $srcLoHiSel `]` `,` $scale `[` $scaleSel `]` `,` $clamp
+      `:` type($res)
+  }];
+}
+
+// packed fp8 × E8M0(scale) → packed bf16 (HCU intrinsic returns <2 x i16>)
+def ROCDL_HCUCvtScalePkBf16Fp8Op :
+    ROCDL_HCU_IntrOp<"cvt.scale.pk.bf16.fp8", [], [], [Pure], 1,
+                     /*requiresAccessGroup=*/0, /*requiresAliasAnalysis=*/0,
+                     /*immArgPositions=*/[2, 3, 4],
+                     /*immArgAttrNames=*/["srcLoHiSel", "clamp", "scaleSel"]>,
+    Arguments<(ins I32:$src, I32:$scale, I1Attr:$srcLoHiSel, I1Attr:$clamp,
+                   I32Attr:$scaleSel)> {
+  let results = (outs ROCDL_V2I16Type:$res);
+  let summary = "Scaled convert packed fp8 to packed bf16";
+  let assemblyFormat = [{
+    attr-dict $src `[` $srcLoHiSel `]` `,` $scale `[` $scaleSel `]` `,` $clamp
+      `:` type($res)
+  }];
+}
+
+// packed bf8 × E8M0(scale) → packed bf16 (HCU intrinsic returns <2 x i16>)
+def ROCDL_HCUCvtScalePkBf16Bf8Op :
+    ROCDL_HCU_IntrOp<"cvt.scale.pk.bf16.bf8", [], [], [Pure], 1,
+                     /*requiresAccessGroup=*/0, /*requiresAliasAnalysis=*/0,
+                     /*immArgPositions=*/[2, 3, 4],
+                     /*immArgAttrNames=*/["srcLoHiSel", "clamp", "scaleSel"]>,
+    Arguments<(ins I32:$src, I32:$scale, I1Attr:$srcLoHiSel, I1Attr:$clamp,
+                   I32Attr:$scaleSel)> {
+  let results = (outs ROCDL_V2I16Type:$res);
+  let summary = "Scaled convert packed bf8 to packed bf16";
+  let assemblyFormat = [{
+    attr-dict $src `[` $srcLoHiSel `]` `,` $scale `[` $scaleSel `]` `,` $clamp
+      `:` type($res)
+  }];
+}
+
+// packed fp8 × E8M0(scale) → packed f32
+def ROCDL_HCUCvtScalePkF32Fp8Op :
+    ROCDL_HCU_IntrOp<"cvt.scale.pk.f32.fp8", [], [], [Pure], 1,
+                     /*requiresAccessGroup=*/0, /*requiresAliasAnalysis=*/0,
+                     /*immArgPositions=*/[2, 3, 4],
+                     /*immArgAttrNames=*/["srcLoHiSel", "clamp", "scaleSel"]>,
+    Arguments<(ins I32:$src, I32:$scale, I1Attr:$srcLoHiSel, I1Attr:$clamp,
+                   I32Attr:$scaleSel)> {
+  let results = (outs ROCDL_V2F32Type:$res);
+  let summary = "Scaled convert packed fp8 to packed f32";
+  let assemblyFormat = [{
+    attr-dict $src `[` $srcLoHiSel `]` `,` $scale `[` $scaleSel `]` `,` $clamp
+      `:` type($res)
+  }];
+}
+
+// packed bf8 × E8M0(scale) → packed f32
+def ROCDL_HCUCvtScalePkF32Bf8Op :
+    ROCDL_HCU_IntrOp<"cvt.scale.pk.f32.bf8", [], [], [Pure], 1,
+                     /*requiresAccessGroup=*/0, /*requiresAliasAnalysis=*/0,
+                     /*immArgPositions=*/[2, 3, 4],
+                     /*immArgAttrNames=*/["srcLoHiSel", "clamp", "scaleSel"]>,
+    Arguments<(ins I32:$src, I32:$scale, I1Attr:$srcLoHiSel, I1Attr:$clamp,
+                   I32Attr:$scaleSel)> {
+  let results = (outs ROCDL_V2F32Type:$res);
+  let summary = "Scaled convert packed bf8 to packed f32";
+  let assemblyFormat = [{
+    attr-dict $src `[` $srcLoHiSel `]` `,` $scale `[` $scaleSel `]` `,` $clamp
+      `:` type($res)
+  }];
+}
+
+// packed f16 / E8M0(scale) → packed fp8  (`old` supplies the untouched half)
+def ROCDL_HCUCvtScalePkFp8F16Op :
+    ROCDL_HCU_IntrOp<"cvt.scale.pk.fp8.f16", [], [], [Pure], 1,
+                     /*requiresAccessGroup=*/0, /*requiresAliasAnalysis=*/0,
+                     /*immArgPositions=*/[3, 4],
+                     /*immArgAttrNames=*/["dstLoHiSel", "scaleSel"]>,
+    Arguments<(ins ROCDL_V2F16Type:$src, I32:$scale, I32:$old, I1Attr:$dstLoHiSel,
+                   I32Attr:$scaleSel)> {
+  let results = (outs I32:$res);
+  let summary = "Scaled convert packed f16 to packed fp8";
+  let assemblyFormat = [{
+    attr-dict $src `,` $scale `->` $old `[` $dstLoHiSel `]` `,` $scaleSel
+      `:` type($src) `,` type($res)
+  }];
+}
+
+// packed f16 / E8M0(scale) → packed bf8
+def ROCDL_HCUCvtScalePkBf8F16Op :
+    ROCDL_HCU_IntrOp<"cvt.scale.pk.bf8.f16", [], [], [Pure], 1,
+                     /*requiresAccessGroup=*/0, /*requiresAliasAnalysis=*/0,
+                     /*immArgPositions=*/[3, 4],
+                     /*immArgAttrNames=*/["dstLoHiSel", "scaleSel"]>,
+    Arguments<(ins ROCDL_V2F16Type:$src, I32:$scale, I32:$old, I1Attr:$dstLoHiSel,
+                   I32Attr:$scaleSel)> {
+  let results = (outs I32:$res);
+  let summary = "Scaled convert packed f16 to packed bf8";
+  let assemblyFormat = [{
+    attr-dict $src `,` $scale `->` $old `[` $dstLoHiSel `]` `,` $scaleSel
+      `:` type($src) `,` type($res)
+  }];
+}
+
+// packed bf16 / E8M0(scale) → packed fp8 (src as <2 x i16>)
+def ROCDL_HCUCvtScalePkFp8Bf16Op :
+    ROCDL_HCU_IntrOp<"cvt.scale.pk.fp8.bf16", [], [], [Pure], 1,
+                     /*requiresAccessGroup=*/0, /*requiresAliasAnalysis=*/0,
+                     /*immArgPositions=*/[3, 4],
+                     /*immArgAttrNames=*/["dstLoHiSel", "scaleSel"]>,
+    Arguments<(ins ROCDL_V2I16Type:$src, I32:$scale, I32:$old, I1Attr:$dstLoHiSel,
+                   I32Attr:$scaleSel)> {
+  let results = (outs I32:$res);
+  let summary = "Scaled convert packed bf16 to packed fp8";
+  let assemblyFormat = [{
+    attr-dict $src `,` $scale `->` $old `[` $dstLoHiSel `]` `,` $scaleSel
+      `:` type($src) `,` type($res)
+  }];
+}
+
+// packed bf16 / E8M0(scale) → packed bf8 (src as <2 x i16>)
+def ROCDL_HCUCvtScalePkBf8Bf16Op :
+    ROCDL_HCU_IntrOp<"cvt.scale.pk.bf8.bf16", [], [], [Pure], 1,
+                     /*requiresAccessGroup=*/0, /*requiresAliasAnalysis=*/0,
+                     /*immArgPositions=*/[3, 4],
+                     /*immArgAttrNames=*/["dstLoHiSel", "scaleSel"]>,
+    Arguments<(ins ROCDL_V2I16Type:$src, I32:$scale, I32:$old, I1Attr:$dstLoHiSel,
+                   I32Attr:$scaleSel)> {
+  let results = (outs I32:$res);
+  let summary = "Scaled convert packed bf16 to packed bf8";
+  let assemblyFormat = [{
+    attr-dict $src `,` $scale `->` $old `[` $dstLoHiSel `]` `,` $scaleSel
+      `:` type($src) `,` type($res)
+  }];
+}
+
+// packed f32 / E8M0(scale) → packed fp8
+// dstLoHiSel chooses which 2-byte half to overwrite; the other half comes from old.
+def ROCDL_HCUCvtScalePkFp8F32Op :
+    ROCDL_HCU_IntrOp<"cvt.scale.pk.fp8.f32", [], [], [Pure], 1,
+                     /*requiresAccessGroup=*/0, /*requiresAliasAnalysis=*/0,
+                     /*immArgPositions=*/[4, 5],
+                     /*immArgAttrNames=*/["dstLoHiSel", "scaleSel"]>,
+    Arguments<(ins F32:$src0, F32:$src1, I32:$scale, I32:$old, I1Attr:$dstLoHiSel,
+                   I32Attr:$scaleSel)> {
+  let results = (outs I32:$res);
+  let summary = "Scaled convert packed f32 to packed fp8";
+  let assemblyFormat = [{
+    attr-dict $src0 `,` $src1 `,` $scale `,` $old `[` $dstLoHiSel `]` `,` $scaleSel
+      `:` type($res)
+  }];
+}
+
+// packed f32 / E8M0(scale) → packed bf8
+def ROCDL_HCUCvtScalePkBf8F32Op :
+    ROCDL_HCU_IntrOp<"cvt.scale.pk.bf8.f32", [], [], [Pure], 1,
+                     /*requiresAccessGroup=*/0, /*requiresAliasAnalysis=*/0,
+                     /*immArgPositions=*/[4, 5],
+                     /*immArgAttrNames=*/["dstLoHiSel", "scaleSel"]>,
+    Arguments<(ins F32:$src0, F32:$src1, I32:$scale, I32:$old, I1Attr:$dstLoHiSel,
+                   I32Attr:$scaleSel)> {
+  let results = (outs I32:$res);
+  let summary = "Scaled convert packed f32 to packed bf8";
+  let assemblyFormat = [{
+    attr-dict $src0 `,` $src1 `,` $scale `,` $old `[` $dstLoHiSel `]` `,` $scaleSel
+      `:` type($res)
   }];
 }
 
@@ -889,8 +1186,9 @@ def ROCDL_HCUGetWaveIdOp :
 
 // Match ROCDL_Permlane{16,32}SwapOp: ImmArgs at positions 2/3 are attributes,
 // not SSA values. Do not use a custom llvmBuilder with Attrs in the Value list.
+// Swaps depend on EXEC, so marking them pure would allow unsafe motion across divergent branches.
 def ROCDL_HCUPermlane16SwapOp :
-    ROCDL_HCU_IntrOp<"permlane16.swap.b32", [], [], [Pure], 1, 0, 0,
+    ROCDL_HCU_IntrOp<"permlane16.swap.b32", [], [], [], 1, 0, 0,
                      [2, 3], ["boundCtrl", "fi"]>,
     Arguments<(ins I32:$dstIn, I32:$src, I1Attr:$boundCtrl, I1Attr:$fi)> {
   let summary = "HCU permlane16 swap";
@@ -905,7 +1203,7 @@ def ROCDL_HCUPermlane16SwapOp :
 }
 
 def ROCDL_HCUPermlane32SwapOp :
-    ROCDL_HCU_IntrOp<"permlane32.swap.b32", [], [], [Pure], 1, 0, 0,
+    ROCDL_HCU_IntrOp<"permlane32.swap.b32", [], [], [], 1, 0, 0,
                      [2, 3], ["boundCtrl", "fi"]>,
     Arguments<(ins I32:$dstIn, I32:$src, I1Attr:$boundCtrl, I1Attr:$fi)> {
   let summary = "HCU permlane32 swap";
@@ -976,124 +1274,60 @@ def ROCDL_HCUWdraInitOp :
   }];
 }
 
-// HCU Matrix Store LDS intrinsics
-class HCU_MatrixStoreLDS_IntrOp<string mnemonic, list<Trait> traits = []> :
-  LLVM_IntrOpBase<ROCDL_Dialect, mnemonic,
-                  "hcu_" # !subst(".","_", mnemonic),
-                  [], [1], traits, 0, 0, 0, 0, 0, 0, [2, 3, 4, 5, 6],
-                  ["offset", "t", "r", "glc", "slc"]>,
-  Arguments<(ins LLVM_Type:$rsrc,
-                 LLVM_AnyPointer:$soffset,
-                 I32Attr:$offset,
-                 I1Attr:$t,
-                 I1Attr:$r,
-                 I1Attr:$glc,
-                 I1Attr:$slc)> {
-  let assemblyFormat =
-      "$rsrc `,` $soffset `[` $offset `,` $t `,` $r `,` $glc `,` $slc `]` "
-      "attr-dict `:` type($rsrc) `,` type($soffset)";
-}
-
-def ROCDL_hcu_matrix_store_32X16_b16 :
-    HCU_MatrixStoreLDS_IntrOp<"matrix.store.32x16.b16">;
-def ROCDL_hcu_matrix_store_32X32_b16 :
-    HCU_MatrixStoreLDS_IntrOp<"matrix.store.32x32.b16">;
-
-// HCU DS scale copy intrinsic
-def ROCDL_ds_scale_copy_ds2buf :
-  LLVM_IntrOpBase<ROCDL_Dialect, "ds.scale.copy.ds2buf",
-                  "hcu_ds_scale_copy_ds2buf",
-                  [], [], [], 0, 0, 0, 0, 0, 0, [2, 3, 4],
-                  ["mode", "offset0", "offset1"]>,
-  Arguments<(ins LLVM_AnyPointer:$ldsAddr, I32:$row,
-                 I8Attr:$mode, I8Attr:$offset0, I8Attr:$offset1)> {
-  let assemblyFormat =
-      "$ldsAddr `,` $row `[` $mode `,` $offset0 `,` $offset1 `]` "
-      "attr-dict `:` type($ldsAddr)";
-}
-
-// HCU packed f32 -> f16/bf16 conversion ops
-def ROCDL_HCUCvtPkBf16F32Op :
-    ROCDL_HCU_IntrOp<"cvt.pk.bf16.f32", [], [], [Pure], 1, 0, 0,
-                     [0, 2, 4], ["src0Mod", "src1Mod", "clamp"]>,
-    Arguments<(ins I32Attr:$src0Mod, F32:$src0,
-                   I32Attr:$src1Mod, F32:$src1, I1Attr:$clamp)> {
-  let results = (outs LLVM_AnyVector:$res);
+def ROCDL_HCUCvtScalePkF16Fp4Op :
+    ROCDL_HCU_IntrOp<"cvt.scale.pk.f16.fp4", [], [], [Pure], 1,
+                     /*requiresAccessGroup=*/0, /*requiresAliasAnalysis=*/0,
+                     /*immArgPositions=*/[2, 3, 4],
+                     /*immArgAttrNames=*/["srcSel", "clamp", "scaleSel"]>,
+    Arguments<(ins I32:$src, I32:$scale, I32Attr:$srcSel, I1Attr:$clamp,
+                   I32Attr:$scaleSel)> {
+  let results = (outs ROCDL_V2F16Type:$res);
+  let summary = "Scaled convert packed fp4 to packed f16";
   let assemblyFormat = [{
-    attr-dict $src0Mod `,` $src0 `,` $src1Mod `,` $src1 `,` $clamp `:` type($res)
+    attr-dict $src `[` $srcSel `]` `,` $scale `[` $scaleSel `]` `,` $clamp
+      `:` type($res)
   }];
 }
 
+def ROCDL_HCUCvtScalePkBf16Fp4Op :
+    ROCDL_HCU_IntrOp<"cvt.scale.pk.bf16.fp4", [], [], [Pure], 1,
+                     /*requiresAccessGroup=*/0, /*requiresAliasAnalysis=*/0,
+                     /*immArgPositions=*/[2, 3, 4],
+                     /*immArgAttrNames=*/["srcSel", "clamp", "scaleSel"]>,
+    Arguments<(ins I32:$src, I32:$scale, I32Attr:$srcSel, I1Attr:$clamp,
+                   I32Attr:$scaleSel)> {
+  let results = (outs ROCDL_V2I16Type:$res);
+  let summary = "Scaled convert packed fp4 to packed bf16";
+  let assemblyFormat = [{
+    attr-dict $src `[` $srcSel `]` `,` $scale `[` $scaleSel `]` `,` $clamp
+      `:` type($res)
+  }];
+}
+
+// Keep modifiers as attributes so LLVM translation inserts them at the intrinsic's immediate positions.
 def ROCDL_HCUCvtPkF16F32Op :
     ROCDL_HCU_IntrOp<"cvt.pk.f16.f32", [], [], [Pure], 1, 0, 0,
-                     [0, 2, 4, 5], ["src0Mod", "src1Mod", "clamp", "omod"]>,
-    Arguments<(ins I32Attr:$src0Mod, F32:$src0, I32Attr:$src1Mod, F32:$src1,
+                     [0, 2, 4, 5],
+                     ["srcAModifier", "srcBModifier", "clamp", "omod"]>,
+    Arguments<(ins I32Attr:$srcAModifier, F32:$srcA,
+                   I32Attr:$srcBModifier, F32:$srcB,
                    I1Attr:$clamp, I32Attr:$omod)> {
-  let results = (outs LLVM_AnyVector:$res);
+  let summary = "Convert two f32 values to packed f16";
+  let results = (outs ROCDL_V2F16Type:$res);
   let assemblyFormat = [{
-    attr-dict $src0Mod `,` $src0 `,` $src1Mod `,` $src1 `,` $clamp `,` $omod `:` type($res)
+    attr-dict $srcAModifier `,` $srcA `,` $srcBModifier `,` $srcB `,` $clamp `,` $omod `:` type($res)
   }];
 }
 
-// HCU packed scaled conversion ops
-class ROCDL_HCUCvtScalePkUpcastF8Op<string mnemonic> :
-    ROCDL_HCU_IntrOp<mnemonic, [], [], [Pure], 1, 0, 0,
-                     [2, 3, 4], ["srcLoHiSel", "clamp", "scaleSel"]>,
-    Arguments<(ins I32:$src0, I32:$scale,
-                   I1Attr:$srcLoHiSel, I1Attr:$clamp, I32Attr:$scaleSel)> {
-  let results = (outs LLVM_AnyVector:$res);
+def ROCDL_HCUCvtPkBf16F32Op :
+    ROCDL_HCU_IntrOp<"cvt.pk.bf16.f32", [], [], [Pure], 1, 0, 0,
+                     [0, 2, 4],
+                     ["srcAModifier", "srcBModifier", "clamp"]>,
+    Arguments<(ins I32Attr:$srcAModifier, F32:$srcA,
+                   I32Attr:$srcBModifier, F32:$srcB, I1Attr:$clamp)> {
+  let summary = "Convert two f32 values to packed bf16";
+  let results = (outs ROCDL_V2BF16Type:$res);
   let assemblyFormat = [{
-    attr-dict $src0 `[` $srcLoHiSel `]` `,` $scale `[` $scaleSel `]` `,` $clamp `:` type($res)
+    attr-dict $srcAModifier `,` $srcA `,` $srcBModifier `,` $srcB `,` $clamp `:` type($res)
   }];
 }
-
-def ROCDL_HCUCvtScalePkF32Fp8Op  : ROCDL_HCUCvtScalePkUpcastF8Op<"cvt.scale.pk.f32.fp8">;
-def ROCDL_HCUCvtScalePkF32Bf8Op  : ROCDL_HCUCvtScalePkUpcastF8Op<"cvt.scale.pk.f32.bf8">;
-def ROCDL_HCUCvtScalePkF16Fp8Op  : ROCDL_HCUCvtScalePkUpcastF8Op<"cvt.scale.pk.f16.fp8">;
-def ROCDL_HCUCvtScalePkF16Bf8Op  : ROCDL_HCUCvtScalePkUpcastF8Op<"cvt.scale.pk.f16.bf8">;
-def ROCDL_HCUCvtScalePkBf16Fp8Op : ROCDL_HCUCvtScalePkUpcastF8Op<"cvt.scale.pk.bf16.fp8">;
-def ROCDL_HCUCvtScalePkBf16Bf8Op : ROCDL_HCUCvtScalePkUpcastF8Op<"cvt.scale.pk.bf16.bf8">;
-
-class ROCDL_HCUCvtScalePkUpcastF4Op<string mnemonic> :
-    ROCDL_HCU_IntrOp<mnemonic, [], [], [Pure], 1, 0, 0,
-                     [2, 3, 4], ["srcSel", "clamp", "scaleSel"]>,
-    Arguments<(ins I32:$src0, I32:$scale,
-                   I32Attr:$srcSel, I1Attr:$clamp, I32Attr:$scaleSel)> {
-  let results = (outs LLVM_AnyVector:$res);
-  let assemblyFormat = [{
-    attr-dict $src0 `[` $srcSel `]` `,` $scale `[` $scaleSel `]` `,` $clamp `:` type($res)
-  }];
-}
-
-def ROCDL_HCUCvtScalePkF16Fp4Op  : ROCDL_HCUCvtScalePkUpcastF4Op<"cvt.scale.pk.f16.fp4">;
-def ROCDL_HCUCvtScalePkBf16Fp4Op : ROCDL_HCUCvtScalePkUpcastF4Op<"cvt.scale.pk.bf16.fp4">;
-
-class ROCDL_HCUCvtScalePkDowncastF16Op<string mnemonic> :
-    ROCDL_HCU_IntrOp<mnemonic, [], [], [Pure], 1, 0, 0,
-                     [3, 4], ["dstLoHiSel", "scaleSel"]>,
-    Arguments<(ins LLVM_AnyVector:$src0, I32:$scale, I32:$old,
-                   I1Attr:$dstLoHiSel, I32Attr:$scaleSel)> {
-  let results = (outs I32:$res);
-  let assemblyFormat = [{
-    attr-dict $src0 `,` $scale `[` $scaleSel `]` `->` $old `[` $dstLoHiSel `]` `:` type($src0) `->` type($res)
-  }];
-}
-
-def ROCDL_HCUCvtScalePkFp8F16Op  : ROCDL_HCUCvtScalePkDowncastF16Op<"cvt.scale.pk.fp8.f16">;
-def ROCDL_HCUCvtScalePkBf8F16Op  : ROCDL_HCUCvtScalePkDowncastF16Op<"cvt.scale.pk.bf8.f16">;
-def ROCDL_HCUCvtScalePkFp8Bf16Op : ROCDL_HCUCvtScalePkDowncastF16Op<"cvt.scale.pk.fp8.bf16">;
-def ROCDL_HCUCvtScalePkBf8Bf16Op : ROCDL_HCUCvtScalePkDowncastF16Op<"cvt.scale.pk.bf8.bf16">;
-
-class ROCDL_HCUCvtScalePkDowncastF32Op<string mnemonic> :
-    ROCDL_HCU_IntrOp<mnemonic, [], [], [Pure], 1, 0, 0,
-                     [4, 5], ["dstLoHiSel", "scaleSel"]>,
-    Arguments<(ins F32:$src0, F32:$src1, I32:$scale, I32:$old,
-                   I1Attr:$dstLoHiSel, I32Attr:$scaleSel)> {
-  let results = (outs I32:$res);
-  let assemblyFormat = [{
-    attr-dict $src0 `,` $src1 `,` $scale `[` $scaleSel `]` `->` $old `[` $dstLoHiSel `]` `:` type($res)
-  }];
-}
-
-def ROCDL_HCUCvtScalePkFp8F32Op : ROCDL_HCUCvtScalePkDowncastF32Op<"cvt.scale.pk.fp8.f32">;
-def ROCDL_HCUCvtScalePkBf8F32Op : ROCDL_HCUCvtScalePkDowncastF32Op<"cvt.scale.pk.bf8.f32">;
