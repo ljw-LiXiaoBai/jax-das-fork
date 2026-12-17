@@ -2868,6 +2868,11 @@ class GemmWorkspaceRewriteVisitor : public DfsHloRewriteVisitor {
         workspace = GemmConfig::kGFX942Workspace;
       } else if (rocm_cc->gfx_version() == "gfx950") {
         workspace = GemmConfig::kGFX950Workspace;
+      } else if (rocm_cc->gfx_version() == "gfx92a" &&
+                 IsCublasLtMatmulF8(*instr)) {
+        ABSL_ASSIGN_OR_RETURN(GemmConfig gemm_config,
+                              GemmConfig::For(instr, gpu_version_));
+        workspace += gemm_config.BatchedFp8ScaleWorkspaceSize();
       }
     }
 

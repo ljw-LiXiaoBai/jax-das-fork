@@ -52,12 +52,12 @@ and are ordered to match that directory listing.
 | Highwayhash | https://github.com/google/highwayhash | `c13d28517a4db259d738ea4886b1f00352a3cc33` | Apache License, Version 2.0 | `third_party/highwayhash` | — |
 | hwloc | https://github.com/open-mpi/hwloc | 2.7.1 | BSD-3-Clause License | `third_party/hwloc` | — |
 | Implib.so | https://github.com/yugr/Implib.so | `2cce6cab8ff2c15f9da858ea0b68646a8d62aef2` | MIT License | `third_party/implib_so` | — |
-| KleidiAI | https://gitlab.arm.com/kleidi/kleidiai | `dce86647385ab2638aa5abebcb652f3e4271970d` | Apache License, Version 2.0 | `third_party/kleidiai` | — |
+| KleidiAI | https://gitlab.arm.com/kleidi/kleidiai | `dce86647385ab2638aa5abebcb652f3e4271970d` | Apache License, Version 2.0 and BSD-3-Clause License | `third_party/kleidiai` | — |
 | libdrm | https://gitlab.freedesktop.org/mesa/drm | 2.4.120 | MIT License | `third_party/libdrm` | — |
 | LLVM Project | https://github.com/llvm/llvm-project | `7024b9e1b423b3c3c6ac76ab6a73cb2c9e4ef842` | Apache License, Version 2.0 with LLVM Exceptions | `third_party/llvm` | Yes |
 | LLVM OpenMP Runtime | https://github.com/llvm/llvm-project (openmp 10.0.1 release tarball) | 10.0.1 | Apache License, Version 2.0 with LLVM Exceptions | `third_party/llvm_openmp` | — |
 | Intel MKL | https://www.intel.com/content/www/us/en/developer/tools/oneapi/onemkl.html | n/a (license-declaration stub) | BSD-3-Clause License (as declared by the vendored Bazel package) | `third_party/mkl` | — |
-| oneDNN (MKL-DNN) | https://github.com/oneapi-src/oneDNN | 3.7.3 | Apache License, Version 2.0 | `third_party/mkl_dnn` | — |
+| oneDNN (MKL-DNN) | https://github.com/oneapi-src/oneDNN | 3.7.3 / 3.12.3 | Apache License, Version 2.0 | `third_party/mkl_dnn` | Yes |
 | MPItrampoline | https://github.com/eschnett/mpitrampoline | `25efb0f7a4cd00ed82bafb8b1a6285fc50d297ed` | MIT License | `third_party/mpitrampoline` | — |
 | nanobind | https://github.com/wjakob/nanobind | `db4827f06f6f1680e5d4004c95fc8d69299dba8b` | BSD-3-Clause License | `third_party/nanobind` | — |
 | NASM | https://www.nasm.us/ | 2.14.02 | BSD-2-Clause License | `third_party/nasm` | — |
@@ -96,7 +96,7 @@ and are ordered to match that directory listing.
 | Tensor IR | https://github.com/NVIDIA/tensor-ir | `63692d79629e6f32a1d8757695590a59e0adbafd` | Apache License, Version 2.0 with LLVM Exceptions | `third_party/tensor_ir` | — |
 | TensorRT | https://github.com/NVIDIA/TensorRT | `9ec6eb6db39188c9f3d25f49c8ee3a9721636b56` | Apache License, Version 2.0 | `third_party/tensorrt` | — |
 | Transformer Engine | https://github.com/NVIDIA/TransformerEngine | 2.5 | Apache License, Version 2.0 | `third_party/transformer_engine` | — |
-| OpenAI Triton | https://github.com/triton-lang/triton | `a77e7c793abc0d0c923a9afb275058e2fe57a198` | MIT License | `third_party/triton` | Yes |
+| OpenAI Triton | https://github.com/triton-lang/triton | `a77e7c793abc0d0c923a9afb275058e2fe57a198` | MIT License | `third_party/triton` | Yes, use https://github.com/HYGON-AI/triton-das/commit/16adea467b6892a5625ccfbd38568f021326ea48 |
 | TensorFlow Standard Library | https://github.com/openxla/xla/tree/main/xla/tsl | vendored with XLA `2508379798db4dbf0af956d12925aab2fe71cb89` | Apache License, Version 2.0 | `third_party/tsl`, `xla/tsl` | — |
 | libuv | https://github.com/libuv/libuv | 1.38.0 | MIT License | `third_party/uv` | — |
 | XNNPACK | https://github.com/google/XNNPACK | `d89ef6669a14db203b3b7935b1b3862cb63fb6df` | BSD-3-Clause License | `third_party/xnnpack` | — |

@@ -239,8 +239,7 @@ auto BlasLt::RegularMatmulPlan::GetAlgorithms(size_t max_algorithm_count,
                                               size_t max_workspace_size) const
     -> absl::StatusOr<std::vector<MatmulAlgorithm>> {
   if (max_workspace_size < scale_workspace_size_) {
-    return absl::InvalidArgumentError(
-        "Matmul workspace is too small for batched FP8 scales");
+    return std::vector<MatmulAlgorithm>{};
   }
   const size_t total_workspace_limit = max_workspace_size;
   max_workspace_size -= scale_workspace_size_;
@@ -451,17 +450,9 @@ absl::StatusOr<BlasLt::MatmulPlanPtr> BlasLt::GetMatmulPlan(
   const auto* rocm_cc = executor_->GetDeviceDescription()
                             .gpu_compute_capability()
                             .rocm_compute_capability();
-  if (rocm_cc != nullptr && rocm_cc->gfx_version() == "gfx92a" &&
-      output_layout.batch_size > 1 &&
-      cfg.scale_mode == gpu::ScaleMode::kTensorScaling &&
-      (xla::primitive_util::IsF8Type(lhs_layout.dtype) ||
-       xla::primitive_util::IsF8Type(rhs_layout.dtype))) {
+  if (rocm_cc != nullptr && rocm_cc->gfx_version() == "gfx92a") {
     plan->batch_size_ = output_layout.batch_size;
-    plan->scale_workspace_size_ =
-        xla::RoundUpTo<size_t>(size_t{4} *
-                                 static_cast<size_t>(plan->batch_size_) *
-                                 sizeof(float),
-                             256);
+    plan->scale_workspace_size_ = cfg.BatchedFp8ScaleWorkspaceSize();
   }
 
   auto assign_alpha_beta = [&](auto scale) {

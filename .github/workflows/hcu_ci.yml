@@ -1,0 +1,191 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+name: HCU CI
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR number (leave empty for manual branch run)"
+        required: false
+        type: string
+        default: ""
+      head_sha:
+        description: "Exact PR head commit SHA"
+        required: false
+        type: string
+        default: ""
+      base_ref:
+        description: "PR base branch"
+        required: false
+        type: string
+        default: ""
+      suite:
+        description: "Test suite (auto: main->full, others->core)"
+        required: false
+        type: choice
+        default: "auto"
+        options:
+          - auto
+          - core
+          - full
+          - jax
+      dispatch_id:
+        description: "Correlation ID from hygon-jxt-ci-gate"
+        required: false
+        type: string
+        default: ""
+      jax_ref:
+        description: "Optional jax-das branch/ref when suite=jax"
+        required: false
+        type: string
+        default: ""
+
+run-name: >-
+  ${{ inputs.pr_number != '' &&
+      format('HCU CI [pr={0} sha={1} suite={2} id={3}]', inputs.pr_number, inputs.head_sha, inputs.suite || 'auto', inputs.dispatch_id) ||
+      format('HCU CI ({0} @ {1})', inputs.suite || 'auto', github.ref_name) }}
+
+jobs:
+  manual_branch_approval:
+    name: Manual Approval for Branch Dispatch
+    runs-on: ubuntu-latest
+    environment: ci-protection
+    if: ${{ inputs.pr_number == '' }}
+    steps:
+      - run: echo "Manual branch dispatch approved."
+
+  verify:
+    name: Verify Gate & Resolve Suite
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    needs: [manual_branch_approval]
+    if: >-
+      !cancelled() &&
+      (needs.manual_branch_approval.result == 'success' ||
+       needs.manual_branch_approval.result == 'skipped')
+    outputs:
+      checkout_ref: ${{ steps.check.outputs.checkout_ref }}
+      expected_sha: ${{ steps.check.outputs.expected_sha }}
+      effective_base: ${{ steps.check.outputs.effective_base }}
+      resolved_suite: ${{ steps.check.outputs.resolved_suite }}
+    steps:
+      - id: check
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          INPUT_PR: ${{ inputs.pr_number }}
+          INPUT_SHA: ${{ inputs.head_sha }}
+          INPUT_BASE: ${{ inputs.base_ref }}
+          INPUT_SUITE: ${{ inputs.suite }}
+          APPROVAL_RESULT: ${{ needs.manual_branch_approval.result }}
+        with:
+          script: |
+            const isAllowedBranch = (b) =>
+              b === 'main' || b === 'dev' || b === 'develop' || b.startsWith('release/');
+
+            const resolveSuite = (requested, baseBranch) => {
+              const s = (requested || 'auto').trim().toLowerCase();
+              if (s === 'core' || s === 'full' || s === 'jax') return s;
+              return baseBranch === 'main' ? 'full' : 'core';
+            };
+
+            const rawPr = process.env.INPUT_PR || '';
+            const prNumStr = rawPr.trim();
+
+            if (!prNumStr) {
+              // Strictly require manual_branch_approval success (blocks whitespace pr_number=" " bypass).
+              if (rawPr !== '' || process.env.APPROVAL_RESULT !== 'success') {
+                core.setFailed('Manual branch dispatch must have empty pr_number and pass ci-protection approval.');
+                return;
+              }
+              if (!context.ref.startsWith('refs/heads/')) {
+                core.setFailed(`Manual branch dispatch requires refs/heads/*, got ${context.ref}`);
+                return;
+              }
+              const branch = context.ref.slice('refs/heads/'.length);
+              if (!isAllowedBranch(branch)) {
+                core.setFailed(`Branch ${branch} is outside allowed scope (main/dev/develop/release/*).`);
+                return;
+              }
+              core.setOutput('checkout_ref', context.sha);
+              core.setOutput('expected_sha', context.sha);
+              core.setOutput('effective_base', branch);
+              core.setOutput('resolved_suite', resolveSuite(process.env.INPUT_SUITE, branch));
+              return;
+            }
+
+            if (context.actor !== 'hygon-jxt-ci-gate[bot]') {
+              core.setFailed(`PR HCU CI must be dispatched by hygon-jxt-ci-gate[bot], got actor=${context.actor}`);
+              return;
+            }
+            if (String(process.env.GITHUB_RUN_ATTEMPT || '1') !== '1') {
+              core.setFailed('Manual re-run is blocked; please comment /rerun-hcu on the PR.');
+              return;
+            }
+
+            const prNumber = Number(prNumStr);
+            const expectedSha = (process.env.INPUT_SHA || '').trim();
+            const expectedBase = (process.env.INPUT_BASE || '').trim();
+            if (!Number.isInteger(prNumber) || prNumber <= 0 || !/^[0-9a-f]{40}$/.test(expectedSha)) {
+              core.setFailed('Invalid pr_number or head_sha input.');
+              return;
+            }
+            if (!isAllowedBranch(expectedBase)) {
+              core.setFailed(`Base branch ${expectedBase} is outside allowed scope (main/dev/develop/release/*).`);
+              return;
+            }
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+            });
+            if (pr.state !== 'open' || pr.draft) {
+              core.setFailed(`PR #${prNumber} must be open and non-draft.`);
+              return;
+            }
+            if (pr.head.sha !== expectedSha || pr.base.ref !== expectedBase) {
+              core.setFailed(`PR snapshot mismatch: live=${pr.head.sha}@${pr.base.ref}`);
+              return;
+            }
+            if (!(pr.labels || []).some((l) => l.name === 'ready-hcu')) {
+              core.setFailed(`PR #${prNumber} is missing label 'ready-hcu'.`);
+              return;
+            }
+
+            core.setOutput('checkout_ref', `refs/pull/${prNumber}/head`);
+            core.setOutput('expected_sha', expectedSha);
+            core.setOutput('effective_base', expectedBase);
+            core.setOutput('resolved_suite', resolveSuite(process.env.INPUT_SUITE, expectedBase));
+
+  core:
+    needs: [verify]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && needs.verify.outputs.resolved_suite == 'core' }}
+    uses: ./.github/workflows/hcu_xla_core_ci.yml
+    with:
+      checkout_ref: ${{ needs.verify.outputs.checkout_ref }}
+      expected_sha: ${{ needs.verify.outputs.expected_sha }}
+
+  full:
+    needs: [verify]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && needs.verify.outputs.resolved_suite == 'full' }}
+    uses: ./.github/workflows/hcu_xla_full_ci.yml
+    with:
+      checkout_ref: ${{ needs.verify.outputs.checkout_ref }}
+      expected_sha: ${{ needs.verify.outputs.expected_sha }}
+
+  jax:
+    needs: [verify]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && needs.verify.outputs.resolved_suite == 'jax' }}
+    uses: ./.github/workflows/hcu_jax_ci.yml
+    with:
+      checkout_ref: ${{ needs.verify.outputs.checkout_ref }}
+      expected_sha: ${{ needs.verify.outputs.expected_sha }}
+      effective_base: ${{ needs.verify.outputs.effective_base }}
+      jax_ref: ${{ inputs.jax_ref }}

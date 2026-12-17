@@ -36,6 +36,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "xla/stream_executor/device_address.h"
@@ -546,6 +547,34 @@ class RocmFftOutOfPlaceTest : public ::testing::Test {
   fft::FftSupport* fft_ = nullptr;
   std::unique_ptr<StreamExecutorAddressAllocator> memory_allocator_;
 };
+
+TEST_F(RocmFftOutOfPlaceTest, RejectsMissingOrFailedInputCopyAllocation) {
+  struct Scratch : CountingScratchAllocator {
+    using CountingScratchAllocator::CountingScratchAllocator;
+    absl::StatusOr<DeviceAddress<uint8_t>> AllocateBytes(int64_t bytes) override {
+      if (fail) return absl::ResourceExhaustedError("No space for input copy");
+      return CountingScratchAllocator::AllocateBytes(bytes);
+    }
+    bool fail = false;
+  } scratch(executor_->device_ordinal(), memory_allocator_.get());
+
+  uint64_t n = 16;
+  auto input = executor_->AllocateArray<std::complex<float>>(n / 2 + 1, 0);
+  auto output = executor_->AllocateArray<float>(n, 0);
+  ASSERT_FALSE(input.is_null());
+  ASSERT_FALSE(output.is_null());
+  for (bool use_allocator : {false, true}) {
+    auto plan = fft_->CreateBatchedPlanWithScratchAllocator(
+        stream_.get(), 1, &n, nullptr, 1, n / 2 + 1, nullptr, 1, n,
+        fft::Type::kC2R, false, 1, use_allocator ? &scratch : nullptr);
+    ASSERT_NE(plan, nullptr);
+    scratch.fail = true;
+    EXPECT_FALSE(fft_->DoFft(stream_.get(), plan.get(), input, &output));
+    scratch.fail = false;
+  }
+  executor_->Deallocate(&input);
+  executor_->Deallocate(&output);
+}
 
 TEST_F(RocmFftOutOfPlaceTest, RealToComplexFloat) {
   for (int n : {16, 128, 1000}) {

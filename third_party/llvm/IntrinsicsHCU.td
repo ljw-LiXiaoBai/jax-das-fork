@@ -331,6 +331,26 @@ def int_hcu_matrix_load_64x16_fp4 : HCUMatrixLoadLDS;
 def int_hcu_matrix_load_128x16_b4 : HCUMatrixLoadLDS;
 def int_hcu_matrix_load_256x16_b4 : HCUMatrixLoadLDS;
 
+// Global -> LDS. Keep this ABI in sync with the HCU code-generation backend.
+// The LDS wave base is passed through m0; bps=0 uses the ordinary LDS layout.
+class HCUGlobalLoadLDS : Intrinsic<
+  [],
+  [LLVMQualPointerType<1>, LLVMQualPointerType<3>,
+   llvm_i32_ty, llvm_i32_ty, llvm_i32_ty],
+  [IntrWillReturn, NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>,
+   ImmArg<ArgIndex<2>>, ImmArg<ArgIndex<3>>, ImmArg<ArgIndex<4>>],
+  "", [SDNPMemOperand]>;
+
+def int_hcu_global_load_dword_lds : HCUGlobalLoadLDS;
+def int_hcu_global_load_dwordx2_lds : HCUGlobalLoadLDS;
+def int_hcu_global_load_dwordx4_lds : HCUGlobalLoadLDS;
+
+// Software async variants use asyncmark/wait_asyncmark to wait for non-BPS
+// global-to-LDS DMA. The signatures and hardware instructions are unchanged.
+def int_hcu_global_load_async_dword_lds : HCUGlobalLoadLDS;
+def int_hcu_global_load_async_dwordx2_lds : HCUGlobalLoadLDS;
+def int_hcu_global_load_async_dwordx4_lds : HCUGlobalLoadLDS;
+
 class HCUMatrixStoreLDS :
   Intrinsic <
   [],                                  // no return (void)
@@ -345,17 +365,17 @@ class HCUMatrixStoreLDS :
    ImmArg<ArgIndex<3>>, ImmArg<ArgIndex<4>>, ImmArg<ArgIndex<5>>,
    ImmArg<ArgIndex<6>>]>;
 
-def int_hcu_matrix_store_128x16_b4 : HCUMatrixStoreLDS;
-def int_hcu_matrix_store_64x16_b8 : HCUMatrixStoreLDS;
-def int_hcu_matrix_store_32x16_b16 : HCUMatrixStoreLDS;
-def int_hcu_matrix_store_64x16_b6 : HCUMatrixStoreLDS;
-def int_hcu_matrix_store_16x16_b32 : HCUMatrixStoreLDS;
-def int_hcu_matrix_store_pk_64x16_b4 : HCUMatrixStoreLDS;
-def int_hcu_matrix_store_64x32_b8 : HCUMatrixStoreLDS;
-def int_hcu_matrix_store_32x32_b16 : HCUMatrixStoreLDS;
-def int_hcu_matrix_store_256x16_b4 : HCUMatrixStoreLDS;
-def int_hcu_matrix_store_128x16_b8 : HCUMatrixStoreLDS;
-def int_hcu_matrix_store_64x16_b16 : HCUMatrixStoreLDS;
+def int_hcu_matrix_store_128x16_b4_lds : HCUMatrixStoreLDS;
+def int_hcu_matrix_store_64x16_b8_lds : HCUMatrixStoreLDS;
+def int_hcu_matrix_store_32x16_b16_lds : HCUMatrixStoreLDS;
+def int_hcu_matrix_store_64x16_b6_lds : HCUMatrixStoreLDS;
+def int_hcu_matrix_store_16x16_b32_lds : HCUMatrixStoreLDS;
+def int_hcu_matrix_store_pk_64x16_b4_lds : HCUMatrixStoreLDS;
+def int_hcu_matrix_store_64x32_b8_lds : HCUMatrixStoreLDS;
+def int_hcu_matrix_store_32x32_b16_lds : HCUMatrixStoreLDS;
+def int_hcu_matrix_store_256x16_b4_lds : HCUMatrixStoreLDS;
+def int_hcu_matrix_store_128x16_b8_lds : HCUMatrixStoreLDS;
+def int_hcu_matrix_store_64x16_b16_lds : HCUMatrixStoreLDS;
 
 class HCUMatrixStoreRTN :
   Intrinsic <
@@ -380,6 +400,34 @@ def int_hcu_matrix_store_pk_64x16_b4_rtn : HCUMatrixStoreRTN;
 def int_hcu_matrix_store_64x32_b8_rtn : HCUMatrixStoreRTN;
 def int_hcu_matrix_store_32x32_b16_rtn : HCUMatrixStoreRTN;
 
+// VGPR → GMEM (no _lds suffix).
+// ISA: matrix_store_* v[vdata], s[rsrc:rsrc+3], m0
+class HCUMatrixStoreVGPR<LLVMType vdata_ty = llvm_v4i32_ty> :
+  Intrinsic <
+  [],
+  [vdata_ty,                           // vdata (VGPR)
+   llvm_v4i32_ty,                      // rsrc (SGPR)
+   llvm_i32_ty,                        // moffset
+   llvm_i1_ty,                         // t
+   llvm_i1_ty,                         // r
+   llvm_i1_ty,                         // glc
+   llvm_i1_ty],                        // slc
+  [IntrWillReturn, IntrWriteMem, IntrConvergent, ImmArg<ArgIndex<2>>,
+   ImmArg<ArgIndex<3>>, ImmArg<ArgIndex<4>>, ImmArg<ArgIndex<5>>,
+   ImmArg<ArgIndex<6>>]>;
+
+def int_hcu_matrix_store_128x16_b4 : HCUMatrixStoreVGPR;
+def int_hcu_matrix_store_64x16_b8 : HCUMatrixStoreVGPR;
+def int_hcu_matrix_store_32x16_b16 : HCUMatrixStoreVGPR;
+def int_hcu_matrix_store_64x16_b6 : HCUMatrixStoreVGPR;
+def int_hcu_matrix_store_16x16_b32 : HCUMatrixStoreVGPR;
+def int_hcu_matrix_store_pk_64x16_b4 : HCUMatrixStoreVGPR;
+def int_hcu_matrix_store_64x32_b8 : HCUMatrixStoreVGPR;
+def int_hcu_matrix_store_32x32_b16 : HCUMatrixStoreVGPR<llvm_v8i32_ty>;
+// Additional VGPR forms matching LDS tile coverage used by MLS.
+def int_hcu_matrix_store_64x16_b16 : HCUMatrixStoreVGPR;
+def int_hcu_matrix_store_128x16_b8 : HCUMatrixStoreVGPR;
+def int_hcu_matrix_store_256x16_b4 : HCUMatrixStoreVGPR;
 
 class AMDGPUDsRead2Intrinsic :
   Intrinsic<[llvm_anyvector_ty], [llvm_anyptr_ty, llvm_i8_ty, llvm_i8_ty, llvm_i1_ty],
@@ -549,6 +597,7 @@ def int_hcu_mmac_f32_16x16x64_fp4  : HCUMMopIntrinsic<llvm_v4f32_ty, llvm_v2i32_
 def int_hcu_mmac_f16_16x16x64_fp4  : HCUMMopIntrinsic<llvm_v4f16_ty, llvm_v2i32_ty>;
 def int_hcu_mmac_bf16_16x16x64_fp4 : HCUMMopIntrinsic<llvm_v4i16_ty, llvm_v2i32_ty>;
 
+// Scaled MMAC reads the scale buffer.
 def int_hcu_mmac_scale_f32_16x16x32_f8f6f4 : Intrinsic<
   [llvm_v4f32_ty], // D
   [llvm_v2i32_ty,  // A
@@ -559,7 +608,9 @@ def int_hcu_mmac_scale_f32_16x16x32_f8f6f4 : Intrinsic<
    llvm_i1_ty,     // lts
    llvm_i32_ty,    // scale_a_offset
    llvm_i32_ty,],  // scale_b_offset
-  [IntrConvergent, IntrNoMem, IntrWillReturn]>;
+  [IntrConvergent, IntrReadMem, IntrWillReturn,
+   ImmArg<ArgIndex<3>>, ImmArg<ArgIndex<4>>, ImmArg<ArgIndex<5>>,
+   ImmArg<ArgIndex<6>>, ImmArg<ArgIndex<7>>]>;
 
 def int_hcu_mmac_scale_f32_16x16x64_fp4 : Intrinsic<
   [llvm_v4f32_ty], // D
@@ -570,7 +621,9 @@ def int_hcu_mmac_scale_f32_16x16x64_fp4 : Intrinsic<
    llvm_i1_ty,     // lts
    llvm_i32_ty,    // scale_a_offset
    llvm_i32_ty,],  // scale_b_offset
-  [IntrConvergent, IntrNoMem, IntrWillReturn]>;
+  [IntrConvergent, IntrReadMem, IntrWillReturn,
+   ImmArg<ArgIndex<3>>, ImmArg<ArgIndex<4>>, ImmArg<ArgIndex<5>>,
+   ImmArg<ArgIndex<6>>]>;
 
 def int_hcu_ds_mpermute_b64 : Intrinsic<
   [llvm_v2i32_ty],
@@ -621,7 +674,9 @@ class HCUPermlaneSwap :
              llvm_i32_ty,  // src
              llvm_i1_ty,   // bound_ctrl
              llvm_i1_ty],  // fi
-            [IntrNoMem, IntrWillReturn, ImmArg<ArgIndex<2>>, ImmArg<ArgIndex<3>>]>;
+            // Swaps depend on EXEC. Keep them out of divergent regions.
+            [IntrNoMem, IntrConvergent, IntrWillReturn,
+             ImmArg<ArgIndex<2>>, ImmArg<ArgIndex<3>>]>;
 
 def int_hcu_permlane16_swap_b32 :
   // ClangBuiltin<"__builtin_hcu_permlane16_swap_b32">,
@@ -726,7 +781,7 @@ class HCUCvtScalePkF8FromF32Intrinsic<string builtin_name> :
             [llvm_float_ty, // src0
              llvm_float_ty, // src1
              llvm_i32_ty,   // scale data
-             llvm_i32_ty,   // src2: other bits preserved by opsel
+             llvm_i32_ty,   // old: other bits, dst[x] = old.b32[x]
              llvm_i1_ty,    // op_sel for dst (0:selects 2 low bytes, 1:selects 2 high bytes)
              llvm_i32_ty],  // scale_sel for scale data (select byte [0..3])
             [IntrNoMem, IntrWillReturn, ImmArg<ArgIndex<4>>, ImmArg<ArgIndex<5>>]>;
@@ -740,9 +795,10 @@ class HCUCvtScalePkF6F4FromF32Intrinsic<string builtin_name> :
             [llvm_float_ty, // src0
              llvm_float_ty, // src1
              llvm_i32_ty,   // scale data
+             llvm_i32_ty,   // old: other bits, dst[x] = old.b32[x]
              llvm_i32_ty,   // op_sel for dst
              llvm_i32_ty],  // scale_sel for scale data (select byte [0..3])
-            [IntrNoMem, IntrWillReturn, ImmArg<ArgIndex<3>>, ImmArg<ArgIndex<4>>]>;
+            [IntrNoMem, IntrWillReturn, ImmArg<ArgIndex<4>>, ImmArg<ArgIndex<5>>]>;
 
 def int_hcu_cvt_scale_pk_fp6_f32 : HCUCvtScalePkF6F4FromF32Intrinsic<"__builtin_hcu_cvt_scale_pk_fp6_f32">;
 def int_hcu_cvt_scale_pk_bf6_f32 : HCUCvtScalePkF6F4FromF32Intrinsic<"__builtin_hcu_cvt_scale_pk_bf6_f32">;
@@ -823,9 +879,10 @@ class HCUCvtScaleSrF8FromF32Intrinsic<string builtin_name> :
             [llvm_float_ty, // src0
              llvm_i32_ty,   // seed data
              llvm_i32_ty,   // scale data
+             llvm_i32_ty,   // old: other bits, dst[x] = old.b32[x]
              llvm_i32_ty,   // op_sel for dst (select byte [0..3])
              llvm_i32_ty],  // scale_sel for scale data (select byte [0..3])
-            [IntrNoMem, IntrWillReturn, ImmArg<ArgIndex<3>>, ImmArg<ArgIndex<4>>]>;
+            [IntrNoMem, IntrWillReturn, ImmArg<ArgIndex<4>>, ImmArg<ArgIndex<5>>]>;
 
 def int_hcu_cvt_scale_sr_fp8_f32  : HCUCvtScaleSrF8FromF32Intrinsic<"__builtin_hcu_cvt_scale_sr_fp8_f32">;
 def int_hcu_cvt_scale_sr_bf8_f32  : HCUCvtScaleSrF8FromF32Intrinsic<"__builtin_hcu_cvt_scale_sr_bf8_f32">;
@@ -836,10 +893,12 @@ class HCUCvtScaleSrF8FromF16Intrinsic<string builtin_name> :
             [llvm_i32_ty,  // src0
              llvm_i32_ty,  // seed data
              llvm_i32_ty,  // scale data
+             llvm_i32_ty,  // old: other bits, dst[x] = old.b32[x]
              llvm_i32_ty,  // op_sel for dst (select byte [0..3])
              llvm_i1_ty,   // op_sel for src0 (0:selects 2 low bytes, 1:selects 2 high bytes)
              llvm_i32_ty], // scale_sel for scale data (select byte [0..3])
-            [IntrNoMem, IntrWillReturn, ImmArg<ArgIndex<3>>, ImmArg<ArgIndex<4>>]>;
+            [IntrNoMem, IntrWillReturn, ImmArg<ArgIndex<4>>, ImmArg<ArgIndex<5>>,
+             ImmArg<ArgIndex<6>>]>;
 
 def int_hcu_cvt_scale_sr_fp8_f16  : HCUCvtScaleSrF8FromF16Intrinsic<"__builtin_hcu_cvt_scale_sr_fp8_f16">;
 def int_hcu_cvt_scale_sr_bf8_f16  : HCUCvtScaleSrF8FromF16Intrinsic<"__builtin_hcu_cvt_scale_sr_bf8_f16">;
@@ -852,9 +911,10 @@ class HCUCvtScaleSrPkF6F4FromF32F16Intrinsic<LLVMType Src0Ty, LLVMType Src1Ty, s
             [Src0Ty,       // src0
              Src1Ty,       // seed data
              llvm_i32_ty,  // scale data
+             llvm_i32_ty,  // old: other bits, dst[x] = old.b32[x]
              llvm_i32_ty,  // op_sel for dst
              llvm_i32_ty], // scale_sel for scale data (select byte [0..3])
-            [IntrNoMem, IntrWillReturn, ImmArg<ArgIndex<3>>, ImmArg<ArgIndex<4>>]>;
+            [IntrNoMem, IntrWillReturn, ImmArg<ArgIndex<4>>, ImmArg<ArgIndex<5>>]>;
 
 def int_hcu_cvt_scale_sr_pk_fp6_f32  : HCUCvtScaleSrPkF6F4FromF32F16Intrinsic<llvm_v2f32_ty, llvm_v2i32_ty, "__builtin_hcu_cvt_scale_sr_pk_fp6_f32">;
 def int_hcu_cvt_scale_sr_pk_bf6_f32  : HCUCvtScaleSrPkF6F4FromF32F16Intrinsic<llvm_v2f32_ty, llvm_v2i32_ty, "__builtin_hcu_cvt_scale_sr_pk_bf6_f32">;

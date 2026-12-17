@@ -16,9 +16,6 @@
 #   HCU_JAX_DAS_GIT_URL   optional, jax-das URL, defaults ${CI_SERVER_URL}/dcutoolkit/deeplearing/jax-das.git
 #   HCU_JAX_DAS_REF       optional, jax-das ref, overrides the develop/main default
 #   HCU_JAX_DAS_TOKEN     optional, token used to clone jax-das, default CI_JOB_TOKEN
-#   TRITON_GIT_URL        optional, enables external Triton instead of the bundled archive
-#   HCU_TRITON_DAS_REF    optional, external Triton ref, defaults to the bundled commit
-#   HCU_TRITON_DAS_TOKEN  optional, token used to clone triton, default CI_JOB_TOKEN
 #   HCU_PYTHON_VERSION    optional, default 3.12
 #   CISMI_CARDS           optional, cards requested through CIsmi, default 4
 
@@ -75,59 +72,6 @@ workflow:
       echo "rocminfo sees ${visible} of the ${expected} reserved HCU card(s)"
       if [ "${visible}" != "${expected}" ]; then
           echo "WARNING: only ${visible} of ${expected} reserved card(s) are enumerable by rocminfo." >&2
-      fi
-    # Use the bundled Triton archive unless an external URL is provided.
-    - |
-      if [ -z "${TRITON_GIT_URL:-}" ]; then
-          echo "@triton: bundled archive"
-      else
-          TRITON_DAS_REF="${HCU_TRITON_DAS_REF:-dc1d0e6d40c09e72241495bc00c15247b7092d96}"
-          # Only hand the job token to our own GitLab host; anything else needs
-          # an explicit HCU_TRITON_DAS_TOKEN.
-          case "${TRITON_GIT_URL}" in
-            "${CI_SERVER_URL%/}"/*)
-              token="${HCU_TRITON_DAS_TOKEN:-${CI_JOB_TOKEN}}" ;;
-            *)
-              if [ -z "${HCU_TRITON_DAS_TOKEN:-}" ]; then
-                  echo "HCU_TRITON_DAS_TOKEN is required for TRITON_GIT_URL=${TRITON_GIT_URL}" >&2
-                  exit 1
-              fi
-              token="${HCU_TRITON_DAS_TOKEN}" ;;
-          esac
-          workdir="$(mktemp -d /tmp/triton-src.XXXXXX)"
-          trap 'rm -rf "${workdir}"' EXIT
-          askpass="$(mktemp /tmp/git-askpass.XXXXXX)"
-          trap 'rm -rf "${workdir}"; rm -f "${askpass}"' EXIT
-          cat > "${askpass}" << 'SCRIPT'
-      #!/bin/sh
-      case "$1" in
-        *Username*) echo "gitlab-ci-token" ;;
-        *Password*) echo "${GIT_TOKEN}" ;;
-      esac
-      SCRIPT
-          chmod 700 "${askpass}"
-          git -c init.defaultBranch=main init -q "${workdir}"
-          git -C "${workdir}" remote add origin "${TRITON_GIT_URL}"
-          if ! GIT_TOKEN="${token}" GIT_ASKPASS="${askpass}" \
-              GIT_TERMINAL_PROMPT=0 \
-              git -C "${workdir}" fetch --depth 1 origin "${TRITON_DAS_REF}"; then
-              GIT_TOKEN="${token}" GIT_ASKPASS="${askpass}" \
-                  GIT_TERMINAL_PROMPT=0 git -C "${workdir}" fetch origin
-              git -C "${workdir}" checkout -q "${TRITON_DAS_REF}"
-          else
-              git -C "${workdir}" checkout -q FETCH_HEAD
-          fi
-          TRITON_SHA=$(git -C "${workdir}" rev-parse HEAD)
-          export TRITON_GZ_STRIP_PREFIX="triton-${TRITON_SHA}"
-          export TRITON_GZ="/tmp/triton-${TRITON_SHA}.tar.gz"
-          git -C "${workdir}" archive --format=tgz \
-              --prefix="${TRITON_GZ_STRIP_PREFIX}/" --output="${TRITON_GZ}" HEAD
-          export TRITON_GZ_SHA256="$(sha256sum "${TRITON_GZ}" | awk '{print $1}')"
-          rm -rf "${workdir}"
-          rm -f "${askpass}"
-          trap - EXIT
-          unset token askpass workdir
-          echo "@triton: ${TRITON_DAS_REF} ${TRITON_SHA} -> ${TRITON_GZ}"
       fi
 
 # ---------------------------------------------------------------------------
