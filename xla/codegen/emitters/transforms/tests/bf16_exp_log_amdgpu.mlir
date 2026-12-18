@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 // Copyright 2026 The OpenXLA Authors. All Rights Reserved.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -92,3 +96,99 @@ module {
 // CHECK-LABEL: llvm.func @exp_vector_bf16
 // CHECK-COUNT-2: llvm.call_intrinsic "llvm.amdgcn.exp2"({{.*}}) : (f32) -> f32
 // CHECK-NOT: __ocml
+
+// -----
+
+module {
+  func.func @exp_bf16_then_sub(%arg0: bf16, %arg1: f32) -> bf16 {
+    %0 = math.exp %arg0 : bf16
+    %1 = arith.extf %0 : bf16 to f32
+    %2 = arith.subf %1, %arg1 : f32
+    %3 = arith.truncf %2 : f32 to bf16
+    return %3 : bf16
+  }
+}
+
+// CHECK-LABEL: llvm.func @exp_bf16_then_sub
+// CHECK: %[[ROOT:.*]] = llvm.call_intrinsic "llvm.amdgcn.exp2"({{.*}}) : (f32) -> f32
+// CHECK: %[[RES:.*]] = llvm.fmul %[[ROOT]], %[[ROOT]] : f32
+// CHECK: %[[NARROW:.*]] = llvm.fptrunc %[[RES]] : f32 to bf16
+// CHECK: %[[ROUNDED:.*]] = llvm.fpext %[[NARROW]] : bf16 to f32
+// CHECK: %[[DIFF:.*]] = llvm.fsub %[[ROUNDED]], %arg1 : f32
+// CHECK: llvm.fptrunc %[[DIFF]] : f32 to bf16
+
+// -----
+
+module {
+  func.func @log_bf16_then_sub(%arg0: bf16, %arg1: f32) -> bf16 {
+    %0 = math.log %arg0 : bf16
+    %1 = arith.extf %0 : bf16 to f32
+    %2 = arith.subf %1, %arg1 : f32
+    %3 = arith.truncf %2 : f32 to bf16
+    return %3 : bf16
+  }
+}
+
+// CHECK-LABEL: llvm.func @log_bf16_then_sub
+// CHECK: %[[LOG:.*]] = llvm.fsub {{.*}} : f32
+// CHECK: %[[NARROW:.*]] = llvm.fptrunc %[[LOG]] : f32 to bf16
+// CHECK: %[[ROUNDED:.*]] = llvm.fpext %[[NARROW]] : bf16 to f32
+// CHECK: %[[DIFF:.*]] = llvm.fsub %[[ROUNDED]], %arg1 : f32
+// CHECK: llvm.fptrunc %[[DIFF]] : f32 to bf16
+
+// -----
+
+module {
+  func.func @exp_bf16_extf_f32_preserved(%arg0: bf16) -> f32 {
+    %0 = math.exp %arg0 : bf16
+    %1 = arith.extf %0 : bf16 to f32
+    return %1 : f32
+  }
+}
+
+// CHECK-LABEL: llvm.func @exp_bf16_extf_f32_preserved
+// CHECK: llvm.fptrunc {{.*}} : f32 to bf16
+// CHECK: llvm.fpext {{.*}} : bf16 to f32
+
+// -----
+
+module {
+  func.func @div_f32_sub_to_bf16_preserved(%arg0: f32, %arg1: f32, %arg2: f32) -> bf16 {
+    %0 = arith.divf %arg0, %arg1 : f32
+    %1 = arith.subf %0, %arg2 : f32
+    %2 = arith.truncf %1 : f32 to bf16
+    return %2 : bf16
+  }
+}
+
+// CHECK-LABEL: llvm.func @div_f32_sub_to_bf16_preserved
+// CHECK: llvm.fdiv
+// CHECK-NOT: llvm.amdgcn.rcp
+
+// -----
+
+module {
+  func.func @rcp_f32_to_bf16(%arg0: f32) -> bf16 {
+    %c1 = arith.constant 1.0 : f32
+    %0 = arith.divf %c1, %arg0 : f32
+    %1 = arith.truncf %0 : f32 to bf16
+    return %1 : bf16
+  }
+}
+
+// CHECK-LABEL: llvm.func @rcp_f32_to_bf16
+// CHECK: %[[QUOTIENT:.*]] = llvm.fdiv
+// CHECK: llvm.fptrunc %[[QUOTIENT]] : f32 to bf16
+
+// -----
+
+module {
+  func.func @div_f32_kept_f32(%arg0: f32, %arg1: f32) -> f32 {
+    %0 = arith.divf %arg0, %arg1 : f32
+    return %0 : f32
+  }
+}
+
+// CHECK-LABEL: llvm.func @div_f32_kept_f32
+// CHECK: llvm.fdiv
+// CHECK-NOT: llvm.amdgcn.rcp

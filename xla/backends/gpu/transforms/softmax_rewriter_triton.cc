@@ -54,6 +54,7 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/layout_util.h"
+#include "xla/literal_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/decision.h"
 #include "xla/service/gpu/alias_info.h"
@@ -199,7 +200,8 @@ bool IsTriviallyConnectedProducerOf(
 }
 
 // Removes the round trips through the low precision type that `FloatNormalization` necessarily leaves behind inside a normalization epilogue, i.e.
-void CollapseRedundantLowPrecisionRoundTrips(HloComputation* computation) {
+bool CollapseRedundantLowPrecisionRoundTrips(HloComputation* computation) {
+  bool changed = false;
   for (HloInstruction* wide : computation->MakeInstructionPostOrder()) {
     if (wide->opcode() != HloOpcode::kConvert) continue;
     const PrimitiveType wide_type = wide->shape().element_type();
@@ -245,7 +247,9 @@ void CollapseRedundantLowPrecisionRoundTrips(HloComputation* computation) {
           wide->shape(), replacement, broadcast->dimensions()));
     }
     ABSL_CHECK_OK(computation->ReplaceInstruction(wide, replacement));
+    changed = true;
   }
+  return changed;
 }
 
 // Creates a fusion corresponding to the input diamond. The resulting

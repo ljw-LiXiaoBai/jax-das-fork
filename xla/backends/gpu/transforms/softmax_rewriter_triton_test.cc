@@ -1333,6 +1333,32 @@ ENTRY main {
   EXPECT_TRUE(verifier().Run(module.get()).status().ok());
 }
 
+TEST_P(SoftmaxRewriterTritonTest, PreservesDivisionByBroadcastExpSum) {
+  const std::string hlo_string = R"(
+HloModule exp_normalization
+add_comp {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT s = f32[] add(a, b)
+}
+ENTRY main {
+  p = f32[64,128]{1,0} parameter(0)
+  exp = f32[64,128]{1,0} exponential(p)
+  zero = f32[] constant(0)
+  rsum = f32[64]{0} reduce(exp, zero), dimensions={1}, to_apply=add_comp
+  bsum = f32[64,128]{1,0} broadcast(rsum), dimensions={0}
+  ROOT div = f32[64,128]{1,0} divide(exp, bsum)
+})";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_TRUE(verifier().Run(module.get()).status().ok());
+  HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kFusion);
+  const HloInstruction* quotient = root->fused_expression_root();
+  EXPECT_THAT(quotient,
+              GmockMatch(m::Divide(m::Op(), m::Broadcast(m::Reduce()))));
+}
+
 INSTANTIATE_TEST_SUITE_P(SoftmaxRewriterTritonTestSuite,
                          SoftmaxRewriterTritonTest, ::testing::Bool(),
                          [](const ::testing::TestParamInfo<bool>& info) {

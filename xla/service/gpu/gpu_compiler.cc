@@ -2302,6 +2302,8 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
         .AddPass<HloPassFix<GpuAlgebraicSimplifier>>(options, gpu_version);
   }
 
+  // Fold scalar constant converts exposed after float normalization and algebraic simplification.
+  pipeline.AddPass<HloConstantFolding>();
   pipeline.AddPass<HloCSE>(/*is_layout_sensitive=*/true);
 
   pipeline.AddPass<HostMemoryTransferAsyncifier>(

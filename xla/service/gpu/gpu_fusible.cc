@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2018 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -142,7 +146,11 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
           : 128;
   const int max_bits_for_aggressive_unrolling =
       max_vector_bit_width / kDefaultUnrollFactor;
-  if (analysis->device_info().cuda_compute_capability().IsBlackwell() &&
+  const bool is_blackwell =
+      analysis->device_info().cuda_compute_capability().IsBlackwell();
+  const bool is_hcu =
+      analysis->device_info().gpu_compute_capability().IsRocm();
+  if ((is_blackwell || is_hcu) &&
       (analysis->emitter_fusion_kind() ==
            HloFusionAnalysis::EmitterFusionKind::kLoop ||
        analysis->emitter_fusion_kind() ==
@@ -200,7 +208,8 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
     // factor 8. The condition above with
     // `smallest_output_dtype_bits < max_bits_for_aggressive_unrolling` also
     // makes sure that normally, we do want to unroll by at least a factor of 8.
-    return std::max(unroll_factor, int64_t{8});
+    return std::max(unroll_factor,
+                    is_blackwell ? int64_t{8} : int64_t{kDefaultUnrollFactor});
   }
   return kDefaultUnrollFactor;
 }

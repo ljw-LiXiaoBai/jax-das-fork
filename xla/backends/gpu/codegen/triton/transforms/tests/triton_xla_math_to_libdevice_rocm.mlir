@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 // Copyright 2026 The OpenXLA Authors. All Rights Reserved.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -69,6 +73,27 @@ func.func @exp_bf16(%arg0: tensor<1024xbf16>) -> tensor<1024xbf16> {
 // CHECK-SAME:    {libname = "libdevice", libpath = "/path/to/libdevice",
 // CHECK-SAME:    pure = true, symbol = "__ocml_exp_f32"}
 // CHECK:       arith.truncf {{.*}} : tensor<1024xf32> to tensor<1024xbf16>
+
+// -----
+
+func.func @exp_bf16_roundtrip(%arg0: tensor<1024xf32>, %arg1: tensor<1024xf32>) -> tensor<1024xbf16> {
+  %input = arith.truncf %arg0 : tensor<1024xf32> to tensor<1024xbf16>
+  %exp = math.exp %input : tensor<1024xbf16>
+  %rounded = arith.extf %exp : tensor<1024xbf16> to tensor<1024xf32>
+  %diff = arith.subf %rounded, %arg1 : tensor<1024xf32>
+  %result = arith.truncf %diff : tensor<1024xf32> to tensor<1024xbf16>
+  return %result : tensor<1024xbf16>
+}
+
+// CHECK-LABEL: @exp_bf16_roundtrip
+// CHECK: %[[INPUT:.*]] = arith.truncf %arg0
+// CHECK: %[[PROMOTED:.*]] = arith.extf %[[INPUT]]
+// CHECK: %[[EXP:.*]] = tt.extern_elementwise %[[PROMOTED]]
+// CHECK-SAME: symbol = "__ocml_exp_f32"
+// CHECK: %[[NARROW:.*]] = arith.truncf %[[EXP]]
+// CHECK: %[[ROUNDED:.*]] = arith.extf %[[NARROW]]
+// CHECK: %[[DIFF:.*]] = arith.subf %[[ROUNDED]], %arg1
+// CHECK: arith.truncf %[[DIFF]]
 
 // -----
 // f16 with a native f16 implementation: no upcast/downcast.
