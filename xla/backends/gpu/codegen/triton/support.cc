@@ -36,6 +36,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/transforms/simplifiers/gather_simplifier.h"
 #include "xla/layout.h"
 #include "xla/primitive_util.h"
 #include "xla/service/algorithm_util.h"
@@ -899,6 +900,37 @@ CodegenDecision IsTritonSupportedInstructionImpl(
       return CodegenDecision::Forbid(
           "Only single-dimension size-2 reverse is supported in Triton.");
     }
+    case HloOpcode::kGather: {
+      const auto* gather = Cast<HloGatherInstruction>(&instr);
+      if (gather->shape().element_type() == S4) {
+        return CodegenDecision::Forbid("S4 is not supported.");
+      }
+      if (!GatherSimplifier::IsSimplifiedGather(gather)) {
+        return CodegenDecision::Forbid(
+            "Only simplified gather is supported in Triton.");
+      }
+      const Shape& indices_shape = gather->operand(1)->shape();
+      if (!primitive_util::IsSignedIntegralType(indices_shape.element_type()) ||
+          indices_shape.dimensions(1) != 1 ||
+          gather->gather_dimension_numbers().start_index_map().size() != 1) {
+        return CodegenDecision::Forbid(
+            "Only single signed-index simplified gather is supported.");
+      }
+      const auto& op_m2m = gather->operand(0)->shape().layout().minor_to_major();
+      const auto& out_m2m = gather->shape().layout().minor_to_major();
+      int op_idx = 0;
+      for (int64_t dim : out_m2m) {
+        if (dim == 0) {
+          continue;
+        }
+        if (op_idx >= op_m2m.size() || dim - 1 != op_m2m[op_idx]) {
+          return CodegenDecision::Forbid(
+              "Gather output layout must match operand layout.");
+        }
+        ++op_idx;
+      }
+      return CodegenDecision::Allow();
+    }
     case HloOpcode::kDot:
       return IsTritonSupportedDot(*Cast<HloDotInstruction>(&instr),
                                   gpu_version);
@@ -942,7 +974,6 @@ bool IsTritonUnsupportedOpcode(HloOpcode opcode) {
     case HloOpcode::kDynamicReshape:
     case HloOpcode::kDynamicSlice:
     case HloOpcode::kDynamicUpdateSlice:
-    case HloOpcode::kGather:
     case HloOpcode::kMulhi:
     case HloOpcode::kRaggedDot:
     case HloOpcode::kReduceWindow:

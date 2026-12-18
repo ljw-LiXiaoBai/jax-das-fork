@@ -264,6 +264,14 @@ SmallVector<Value> GetRuntimeValues(
       TensorValue value = values.at(rt);
       mlir::OpBuilder builder(value.getContext());
       builder.setInsertionPointAfterValue(value);
+      if (value.getType().getRank() > 0) {
+        auto scalar_tensor_type =
+            mlir::RankedTensorType::get({}, value.getType().getElementType());
+        value = mlir::cast<TensorValue>(
+            mlir::stablehlo::ReshapeOp::create(builder, value.getLoc(),
+                                               scalar_tensor_type, value)
+                .getResult());
+      }
       runtime_values.push_back(
           mlir::tensor::ExtractOp::create(builder, value.getLoc(), value));
     }
@@ -1115,6 +1123,14 @@ absl::StatusOr<TensorValue> EmitTiledHloInstruction(
     // Dynamic slice is implemented as a load and does not require any further
     // processing.
     return values[tiled_hlo.operand(0)];
+  }
+
+  if (hlo->opcode() == HloOpcode::kGather) {
+    ABSL_ASSIGN_OR_RETURN(
+        SmallVector<int64_t> storage_tile_sizes,
+        GetStorageShape(tiled_hlo.tile_sizes(), hlo->shape()));
+    return EmitTiledReshape(b, storage_tile_sizes,
+                            values[tiled_hlo.operand(0)]);
   }
 
   return absl::UnimplementedError(

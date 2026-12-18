@@ -647,6 +647,7 @@ cc_library(
         "//xla:xla_data_proto_cc",
         "//xla/codegen/xtile/codegen:emitter_helpers",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/transforms/simplifiers:gather_simplifier",
         "//xla/service:algorithm_util",
         "//xla/service:decision",
         "//xla/service/gpu:backend_configs_cc",

@@ -174,6 +174,17 @@ TiledEmitterConstraints::DeriveCustomConstraints(
       }
       continue;
     }
+
+    // Require simplified gather batch dim to be tiled with size 1.
+    if (hlo->opcode() == HloOpcode::kGather) {
+      SymbolicMap size_map = instruction->symbolic_tile().size_map();
+      MLIRContext* ctx = size_map.GetContext();
+      ConstraintExpression::Constraint batch_dim_constraint{
+          CreateDimExpr(0, ctx), Interval{1, 1}};
+      result.push_back(CustomConstraints{
+          size_map, ConstraintExpression(batch_dim_constraint)});
+      continue;
+    }
   }
 
   return result;

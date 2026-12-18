@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -3697,6 +3701,51 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Bool()),
     SupportTestDeviceAndTilingToString);
 
+class GatherSupportTest : public SupportTest {
+ public:
+  bool EnableTilingPropagation() const override { return false; }
+};
+
+TEST_F(GatherSupportTest, SimplifiedSingleIndexGather) {
+  const std::string kHlo = R"(
+ENTRY triton_computation {
+  operand = bf16[64,128] parameter(0)
+  indices = s32[16,1] parameter(1)
+  ROOT g = bf16[16,1,128] gather(operand, indices),
+    offset_dims={1,2}, collapsed_slice_dims={}, start_index_map={0},
+    index_vector_dim=1, slice_sizes={1,128}
+})";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* gather = module->entry_computation()->root_instruction();
+  EXPECT_TRUE(IsTritonSupportedInstruction(*gather, AllDevicesToTest()[0]));
+}
+
+TEST_F(GatherSupportTest, UnsupportedGatherVariants) {
+  const std::string kMultiIndex = R"(
+ENTRY triton_computation {
+  operand = bf16[16,32,64] parameter(0)
+  indices = s32[8,2] parameter(1)
+  ROOT g = bf16[8,1,1,64] gather(operand, indices),
+    offset_dims={1,2,3}, collapsed_slice_dims={}, start_index_map={0,1},
+    index_vector_dim=1, slice_sizes={1,1,64}
+})";
+  TF_ASSERT_OK_AND_ASSIGN(auto m1, ParseAndReturnVerifiedModule(kMultiIndex));
+  EXPECT_FALSE(IsTritonSupportedInstruction(
+      *m1->entry_computation()->root_instruction(), AllDevicesToTest()[0]));
+
+  const std::string kUnsignedIndex = R"(
+ENTRY triton_computation {
+  operand = bf16[64,128] parameter(0)
+  indices = u32[16,1] parameter(1)
+  ROOT g = bf16[16,1,128] gather(operand, indices),
+    offset_dims={1,2}, collapsed_slice_dims={}, start_index_map={0},
+    index_vector_dim=1, slice_sizes={1,128}
+})";
+  TF_ASSERT_OK_AND_ASSIGN(auto m2, ParseAndReturnVerifiedModule(kUnsignedIndex));
+  EXPECT_FALSE(IsTritonSupportedInstruction(
+      *m2->entry_computation()->root_instruction(), AllDevicesToTest()[0]));
+}
+
 // This denotes opcodes that are explicitly not supported by the generic Triton
 // emitter, and have also not been tested at all in the support test. If you
 // are adding a new opcode that can't be easily added to other parametrized
@@ -3709,7 +3758,6 @@ constexpr std::array kUnsupportedOps = {
     HloOpcode::kDynamicReshape,
     HloOpcode::kDynamicSlice,
     HloOpcode::kDynamicUpdateSlice,
-    HloOpcode::kGather,
     HloOpcode::kMulhi,
     HloOpcode::kRaggedDot,
     HloOpcode::kReduceWindow,
@@ -3770,6 +3818,7 @@ absl::flat_hash_set<HloOpcode> AllTestedOpcodes() {
   ret.emplace(HloOpcode::kDot);
   ret.emplace(HloOpcode::kFft);
   ret.emplace(HloOpcode::kFusion);
+  ret.emplace(HloOpcode::kGather);
   ret.emplace(HloOpcode::kGetDimensionSize);
   ret.emplace(HloOpcode::kGetTupleElement);
   ret.emplace(HloOpcode::kInfeed);
