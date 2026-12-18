@@ -30,11 +30,14 @@ limitations under the License.
 #include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/literal_util.h"
 #include "xla/service/hlo_verifier.h"
+#include "xla/service/topk_rewriter.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/tsl/platform/status_matchers.h"
 #include "xla/types.h"
 
 namespace xla::gpu {
@@ -296,6 +299,228 @@ TEST(SortPrefixPolicy, PreservesIntegerEndpointTiesAcrossTail) {
                 after->ToProto().SerializeAsString());
     }
   }
+}
+
+bool HasShortTopK(const HloModule& module) {
+  for (const HloInstruction* op : module.entry_computation()->instructions()) {
+    if (op->opcode() == HloOpcode::kCustomCall &&
+        op->custom_call_target() == "__gpu$TopK")
+      return true;
+  }
+  return false;
+}
+
+TEST(SortPrefixPolicy, ShortRowsCoverIntegerKeysAndOrdinalPairs) {
+  for (const std::string dtype : {"s32", "u32"}) {
+    for (int64_t n : {16, 33, 64, 127, 256, 512}) {
+      for (int64_t k : {1, 3, 4, 7, 16}) {
+        for (bool pairs : {false, true}) {
+          auto module = RewritePrefix(dtype, n, k, 7, pairs, true, "gfx936",
+                                      false, false, true, false, true);
+          ASSERT_TRUE(module.ok()) << module.status();
+          EXPECT_TRUE(HasShortTopK(**module)) << dtype << ": " << n << "," << k;
+          se::DeviceDescription device;
+          device.set_rocm_compute_capability("gfx936");
+          auto again = SortRewriter(device).Run(module->get());
+          ASSERT_TRUE(again.ok()) << again.status();
+          EXPECT_FALSE(*again);
+        }
+      }
+    }
+  }
+}
+
+TEST(SortPrefixPolicy, ShortRowsPreserveUnsupportedSorts) {
+  for (const auto& dims :
+       std::vector<std::vector<int64_t>>{{15, 4}, {513, 4}, {64, 17}}) {
+    auto module = RewritePrefix("s32", dims[0], dims[1]);
+    ASSERT_TRUE(module.ok()) << module.status();
+    EXPECT_FALSE(HasShortTopK(**module));
+  }
+  for (const std::string arch : {"gfx90a", "gfx942", "gfx938"}) {
+    auto module = RewritePrefix("s32", 64, 4, 7, false, true, arch);
+    ASSERT_TRUE(module.ok()) << module.status();
+    EXPECT_FALSE(HasShortTopK(**module));
+  }
+  for (int variant = 0; variant < 5; ++variant) {
+    auto module =
+        RewritePrefix("s32", 64, 4, 7, variant >= 3, variant != 0, "gfx936",
+                      variant == 1, variant == 2, variant != 4, false, false);
+    ASSERT_TRUE(module.ok()) << module.status();
+    EXPECT_FALSE(HasShortTopK(**module)) << variant;
+  }
+}
+
+TEST(SortPrefixPolicy, ShortF16KeepsNativeValues) {
+  auto module = RewritePrefix("f16", 64, 4, 8192, true, true, "gfx936", false,
+                              false, true, false, true);
+  ASSERT_TRUE(module.ok()) << module.status();
+  EXPECT_TRUE(HasShortTopK(**module));
+  for (const HloInstruction* op :
+       (*module)->entry_computation()->instructions()) {
+    if (op->opcode() == HloOpcode::kCustomCall &&
+        op->custom_call_target() == "__gpu$TopK") {
+      EXPECT_EQ(op->operand(0)->shape().element_type(), F16);
+    }
+  }
+  auto unsupported = RewritePrefix("f16", 64, 4, 8192, false);
+  ASSERT_TRUE(unsupported.ok()) << unsupported.status();
+  EXPECT_FALSE(HasShortTopK(**unsupported));
+}
+
+TEST(SortPrefixPolicy, ShortF32RequiresExistingRadixEligibility) {
+  for (int64_t batch : {3, 8192}) {
+    auto module = RewritePrefix("f32", 64, 4, batch, true, true, "gfx936",
+                                false, false, true, false, true);
+    ASSERT_TRUE(module.ok()) << module.status();
+    EXPECT_EQ(HasShortTopK(**module), batch == 8192);
+  }
+}
+
+TEST(SortPrefixPolicy, ShortRowsRejectNonStrictComparator) {
+  auto original = RewritePrefix("s32", 64, 4, 7, false, true, "gfx936", false,
+                                false, true, false, false, false);
+  ASSERT_TRUE(original.ok()) << original.status();
+  std::string hlo = (*original)->ToString();
+  auto pos = hlo.find("direction=GT");
+  ASSERT_NE(pos, std::string::npos);
+  hlo.replace(pos, 12, "direction=GE");
+  auto module = ParseAndReturnUnverifiedModule(hlo);
+  ASSERT_TRUE(module.ok()) << module.status();
+  se::DeviceDescription device;
+  device.set_rocm_compute_capability("gfx936");
+  ASSERT_TRUE(SortRewriter(device).Run(module->get()).ok());
+  EXPECT_FALSE(HasShortTopK(**module));
+}
+
+absl::StatusOr<std::unique_ptr<HloModule>> PackedBf16Module(int64_t n,
+                                                            int64_t k,
+                                                            int64_t batch = 3) {
+  std::string prefix = batch == 0 ? "" : std::to_string(batch) + ",";
+  std::string input = "[" + prefix + std::to_string(n) + "]";
+  std::string output = "[" + prefix + std::to_string(k) + "]";
+  ABSL_ASSIGN_OR_RETURN(
+      auto module,
+      ParseAndReturnUnverifiedModule(
+          "HloModule packed\nENTRY main {\n x = bf16" + input +
+          " parameter(0)\n ROOT selected = (bf16" + output + ", s32" + output +
+          ") topk(x), k=" + std::to_string(k) + ", largest=true\n}\n"));
+  ABSL_RETURN_IF_ERROR(TopkDecomposer().Run(module.get()).status());
+  return module;
+}
+
+bool HasNativeBf16Topk(const HloModule& module) {
+  for (const HloInstruction* op : module.entry_computation()->instructions()) {
+    if (op->opcode() == HloOpcode::kCustomCall &&
+        op->custom_call_target() == "__gpu$TopK" &&
+        op->operand(0)->shape().element_type() == BF16)
+      return true;
+  }
+  return false;
+}
+
+TEST(SortPrefixPolicy, RecoversPackedBf16ValuesAndIndices) {
+  se::DeviceDescription device;
+  device.set_rocm_compute_capability("gfx936");
+  for (int64_t batch : {0, 3, 16}) {
+    for (int64_t n : {16, 64, 128, 512}) {
+      for (int64_t k : {1, 4, 16}) {
+        auto module = PackedBf16Module(n, k, batch);
+        ASSERT_OK(module.status());
+        ASSERT_OK(SortRewriter(device).Run(module->get()).status());
+        ASSERT_OK(HloVerifier(false, false).Run(module->get()).status());
+        EXPECT_TRUE(HasNativeBf16Topk(**module));
+        auto second = SortRewriter(device).Run(module->get());
+        ASSERT_OK(second.status());
+        EXPECT_FALSE(*second);
+      }
+    }
+  }
+}
+
+TEST(SortPrefixPolicy, PackedBf16KeepsEncodedKeyConsumers) {
+  auto module = PackedBf16Module(64, 4);
+  ASSERT_OK(module.status());
+  HloComputation* comp = (*module)->entry_computation();
+  HloInstruction* slice = nullptr;
+  for (HloInstruction* op : comp->instructions()) {
+    if (op->opcode() == HloOpcode::kSlice) slice = op;
+  }
+  ASSERT_NE(slice, nullptr);
+  HloInstruction* consumer =
+      comp->AddInstruction(HloInstruction::CreateCustomCall(
+          ShapeUtil::MakeShape(S32, {}), {slice}, "consume_packed_keys"));
+  Cast<HloCustomCallInstruction>(consumer)->set_custom_call_has_side_effect(
+      true);
+  se::DeviceDescription device;
+  device.set_rocm_compute_capability("gfx936");
+  ASSERT_OK(SortRewriter(device).Run(module->get()).status());
+  EXPECT_FALSE(HasNativeBf16Topk(**module));
+  EXPECT_TRUE(HasShortTopK(**module));
+  EXPECT_OK(HloVerifier(false, false).Run(module->get()).status());
+}
+
+TEST(SortPrefixPolicy, PackedBf16RejectsDifferentEncoding) {
+  for (int variant = 0; variant < 2; ++variant) {
+    auto module = PackedBf16Module(64, 4);
+    ASSERT_OK(module.status());
+    HloComputation* comp = (*module)->entry_computation();
+    HloInstruction* target = nullptr;
+    for (HloInstruction* op : comp->instructions()) {
+      if (op->opcode() == HloOpcode::kIota && variant == 0) target = op;
+      if (op->opcode() == HloOpcode::kConstant && variant == 1 &&
+          op->literal().Get<int32_t>({}) == -65536)
+        target = op;
+    }
+    ASSERT_NE(target, nullptr);
+    HloInstruction* scalar = comp->AddInstruction(
+        HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(0)));
+    HloInstruction* replacement =
+        variant == 0 ? comp->AddInstruction(HloInstruction::CreateBroadcast(
+                           target->shape(), scalar, {}))
+                     : scalar;
+    ASSERT_OK(comp->ReplaceInstruction(target, replacement));
+    se::DeviceDescription device;
+    device.set_rocm_compute_capability("gfx936");
+    ASSERT_OK(SortRewriter(device).Run(module->get()).status());
+    EXPECT_FALSE(HasNativeBf16Topk(**module));
+    EXPECT_OK(HloVerifier(false, false).Run(module->get()).status());
+  }
+}
+
+TEST(SortPrefixPolicy, PackedBf16RetainsArchitectureAndShapeGates) {
+  for (const std::string arch : {"gfx936", "gfx938", "gfx942"}) {
+    for (int64_t n : {15, 64, 513}) {
+      auto module = PackedBf16Module(n, 4);
+      ASSERT_OK(module.status());
+      se::DeviceDescription device;
+      device.set_rocm_compute_capability(arch);
+      ASSERT_OK(SortRewriter(device).Run(module->get()).status());
+      EXPECT_EQ(HasNativeBf16Topk(**module), arch == "gfx936" && n == 64);
+    }
+  }
+}
+
+TEST(SortPrefixPolicy, PackedBf16RetainsPackingControlDependencies) {
+  auto module = PackedBf16Module(64, 4);
+  ASSERT_OK(module.status());
+  HloComputation* comp = (*module)->entry_computation();
+  HloInstruction* bitcast = nullptr;
+  for (HloInstruction* op : comp->instructions()) {
+    if (op->opcode() == HloOpcode::kBitcastConvert &&
+        op->operand(0)->opcode() == HloOpcode::kConvert)
+      bitcast = op;
+  }
+  ASSERT_NE(bitcast, nullptr);
+  HloInstruction* barrier = comp->AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(0)));
+  ASSERT_OK(barrier->AddControlDependencyTo(bitcast));
+  se::DeviceDescription device;
+  device.set_rocm_compute_capability("gfx936");
+  ASSERT_OK(SortRewriter(device).Run(module->get()).status());
+  EXPECT_FALSE(HasNativeBf16Topk(**module));
+  EXPECT_EQ(bitcast->control_predecessors().size(), 1);
+  EXPECT_OK(HloVerifier(false, false).Run(module->get()).status());
 }
 
 }  // namespace

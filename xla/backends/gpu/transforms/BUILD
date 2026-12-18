@@ -4558,6 +4558,7 @@ xla_cc_test(
 
 xla_cc_test(
     name = "sort_rewriter_prefix_test",
+    local_defines = ["ABSL_DEFINE_UNQUALIFIED_STATUS_TESTING_MACROS"],
     srcs = ["sort_rewriter_prefix_test.cc"],
     deps = [
         ":sort_rewriter",
@@ -4567,6 +4568,8 @@ xla_cc_test(
         "//xla/hlo/ir:hlo",
         "//xla/hlo/parser:hlo_parser",
         "//xla/service:hlo_verifier",
+        "//xla/service:topk_rewriter",
+        "//xla/tsl/platform:status_matchers",
         "//xla/stream_executor:device_description",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status:status_macros",

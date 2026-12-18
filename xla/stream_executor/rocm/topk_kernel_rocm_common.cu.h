@@ -342,6 +342,169 @@ __device__ SmallTopKResult SelectFiniteTopK(T* data, int n, T* values,
 }
 #endif
 
+// One wave selects a short row; separate waves in a block are independent.
+template <size_t K, int ItemsPerLane, typename T>
+__device__ __forceinline__ void SelectShortRow(T* data, int n, T* output,
+                                               uint32_t* output_indices,
+                                               int k) {
+  const uint32_t lane = threadIdx.x;
+  const uint32_t row = blockIdx.x * blockDim.y + threadIdx.y;
+  T* input = data + static_cast<size_t>(row) * n;
+  uint64_t items[ItemsPerLane];
+#pragma unroll
+  for (int j = 0; j < ItemsPerLane; ++j) {
+    uint32_t index = lane + 64 * j;
+    uint64_t item = 0;
+    if (index < n) {
+      uint32_t ordered;
+      if constexpr (std::is_same_v<T, int32_t>) {
+        ordered = static_cast<uint32_t>(input[index]) ^ 0x80000000u;
+      } else if constexpr (std::is_same_v<T, uint32_t>) {
+        ordered = input[index];
+      } else if constexpr (std::is_same_v<T, xla::half> ||
+                           std::is_same_v<T, xla::bfloat16>) {
+        // Native F16 total-order sorting distinguishes signed zeros and keeps all NaN/subnormal payload bits.
+        uint16_t bits = reinterpret_cast<const uint16_t*>(input)[index];
+        ordered = (bits & 0x8000u) ? static_cast<uint16_t>(~bits)
+                                   : static_cast<uint16_t>(bits ^ 0x8000u);
+      } else {
+        float value = static_cast<float>(input[index]);
+        uint32_t bits = __float_as_uint(value);
+        // Radix ordering preserves subnormal bit patterns.
+        if ((bits & 0x7fffffffu) == 0) bits = 0;
+        ordered = (bits & 0x80000000u) ? ~bits : bits ^ 0x80000000u;
+      }
+      item = (static_cast<uint64_t>(ordered) << 32) | (0xffffffffu - index);
+    }
+    items[j] = item;
+  }
+#pragma unroll
+  for (int out = 0; out < K; ++out) {
+    if (out >= k) break;
+    uint64_t winner = 0;
+#pragma unroll
+    for (int j = 0; j < ItemsPerLane; ++j) {
+      winner = winner > items[j] ? winner : items[j];
+    }
+#pragma unroll
+    for (int offset = 32; offset > 0; offset /= 2) {
+      uint64_t other = GpuShuffle<ShflType::kXor>(winner, offset);
+      winner = winner > other ? winner : other;
+    }
+    if (lane == 0) {
+      uint32_t index = 0xffffffffu - static_cast<uint32_t>(winner);
+      if constexpr (std::is_same_v<T, xla::bfloat16>) {
+        uint16_t bits = reinterpret_cast<const uint16_t*>(input)[index];
+        // Match the BF16 -> F32 -> BF16 decode: quiet signaling NaNs while retaining their sign and payload.
+        if ((bits & 0x7fffu) > 0x7f80u) bits |= 0x0040u;
+        reinterpret_cast<uint16_t*>(
+            output)[static_cast<size_t>(row) * k + out] = bits;
+      } else {
+        output[static_cast<size_t>(row) * k + out] = input[index];
+      }
+      output_indices[static_cast<size_t>(row) * k + out] = index;
+    }
+#pragma unroll
+    for (int j = 0; j < ItemsPerLane; ++j) {
+      items[j] = items[j] == winner ? 0 : items[j];
+    }
+  }
+}
+
+// For 16-bit total-order keys, a 9-bit ordinal and the value fit in U32.
+template <size_t K, int ItemsPerLane, typename T>
+__device__ __forceinline__ void SelectCompactShortRow(T* data, int n, T* output,
+                                                      uint32_t* output_indices,
+                                                      int k) {
+  constexpr int kWidth = 16;
+  const uint32_t lane = threadIdx.x;
+  const uint32_t row = blockIdx.x * blockDim.y + threadIdx.y;
+  const uint16_t* input =
+      reinterpret_cast<const uint16_t*>(data) + static_cast<size_t>(row) * n;
+  uint32_t items[ItemsPerLane];
+#pragma unroll
+  for (int j = 0; j < ItemsPerLane; ++j) {
+    uint32_t index = lane + kWidth * j;
+    uint32_t key = 0;
+    if (index < n) {
+      uint16_t bits = input[index];
+      uint32_t ordered = (bits & 0x8000u)
+                             ? static_cast<uint16_t>(~bits)
+                             : static_cast<uint16_t>(bits ^ 0x8000u);
+      key = (ordered << 9) | (511u - index);
+    }
+    items[j] = key;
+  }
+#pragma unroll
+  for (int out = 0; out < K; ++out) {
+    if (out >= k) break;
+    uint32_t winner = 0;
+#pragma unroll
+    for (int j = 0; j < ItemsPerLane; ++j) {
+      winner = winner > items[j] ? winner : items[j];
+    }
+#pragma unroll
+    for (int offset = kWidth / 2; offset > 0; offset /= 2) {
+      uint32_t other = __shfl_xor(winner, offset, kWidth);
+      winner = winner > other ? winner : other;
+    }
+    if (lane == 0) {
+      uint32_t index = 511u - (winner & 511u);
+      uint16_t bits = input[index];
+      if constexpr (std::is_same_v<T, xla::bfloat16>) {
+        if ((bits & 0x7fffu) > 0x7f80u) bits |= 0x0040u;
+      }
+      reinterpret_cast<uint16_t*>(output)[static_cast<size_t>(row) * k + out] =
+          bits;
+      output_indices[static_cast<size_t>(row) * k + out] = index;
+    }
+#pragma unroll
+    for (int j = 0; j < ItemsPerLane; ++j) {
+      items[j] = items[j] == winner ? 0 : items[j];
+    }
+  }
+}
+
+#define SHORT_KERNEL_TRAIT(K_VAL, TYPE) \
+  stream_executor::gpu::ShortTopKKernel<K_VAL, TYPE>
+
+template <size_t K, typename KT>
+__launch_bounds__(256) __global__
+    void RunShort(KT* data, int n, KT* result, uint32_t* result_idxs, int k) {
+  if constexpr (std::is_same_v<KT, xla::half> ||
+                std::is_same_v<KT, xla::bfloat16>) {
+    if (n <= 128) {
+      if (n <= 64)
+        SelectCompactShortRow<K, 4>(data, n, result, result_idxs, k);
+      else
+        SelectCompactShortRow<K, 8>(data, n, result, result_idxs, k);
+      return;
+    }
+  }
+  if (n <= 64)
+    SelectShortRow<K, 1>(data, n, result, result_idxs, k);
+  else if (n <= 128)
+    SelectShortRow<K, 2>(data, n, result, result_idxs, k);
+  else if (n <= 256)
+    SelectShortRow<K, 4>(data, n, result, result_idxs, k);
+  else
+    SelectShortRow<K, 8>(data, n, result, result_idxs, k);
+}
+
+#define REGISTER_SHORT_TOPK_KERNEL(K_VAL, TYPE)                               \
+  GPU_KERNEL_REGISTRY_REGISTER_KERNEL_STATICALLY(                             \
+      ShortTopKKernelRocm_K##K_VAL##_##TYPE, SHORT_KERNEL_TRAIT(K_VAL, TYPE), \
+      stream_executor::rocm::kROCmPlatformId, ([](size_t arity) {             \
+        return stream_executor::KernelLoaderSpec::                            \
+            CreateSerializableInProcessSymbolSpec(                            \
+                "short_topk_k" #K_VAL "_" #TYPE,                              \
+                absl::bit_cast<void*>(&RunShort<K_VAL, TYPE>),                \
+                "short_topk_k" #K_VAL "_" #TYPE, arity);                      \
+      }));                                                                    \
+  KERNEL_SYMBOL_REGISTRY_REGISTER_SYMBOL_STATICALLY(                          \
+      short_topk_k##K_VAL##_##TYPE, stream_executor::rocm::kROCmPlatformId,   \
+      (&RunShort<K_VAL, TYPE>));
+
 template <size_t K, typename KT, typename VT>
 __launch_bounds__(stream_executor::gpu::kTopKMaxThreadsPerBlock, 1) __global__
     void Run(KT* data, int n, KT* result, uint32_t* result_idxs, int k) {

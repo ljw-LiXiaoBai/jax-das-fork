@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -36,6 +40,12 @@ struct TopKKernel {
                                    stream_executor::DeviceAddress<KT>,
                                    stream_executor::DeviceAddress<uint32_t>,
                                    size_t>;
+};
+
+// A separate short-row entry point keeps its register allocation independent of the general TopK implementation.
+template <size_t K, typename KT>
+struct ShortTopKKernel {
+  using KernelType = typename TopKKernel<K, KT, uint32_t>::KernelType;
 };
 
 }  // namespace stream_executor::gpu

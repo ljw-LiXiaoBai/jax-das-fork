@@ -26,6 +26,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #include "absl/numeric/bits.h"
@@ -130,6 +131,18 @@ absl::StatusOr<se::KernelLoaderSpec> GetTopKKernelForKAndPlatformAndN<float>(
   return GetTopKKernelForKAndPlatform<float, uint32_t>(k, id);
 }
 
+template <typename T>
+absl::StatusOr<se::KernelLoaderSpec> GetShortTopKKernel(size_t k,
+                                                        se::Platform::Id id) {
+  auto& registry = se::gpu::GpuKernelRegistry::GetGlobalRegistry();
+  if (k <= 1) return registry.FindKernel<se::gpu::ShortTopKKernel<1, T>>(id);
+  if (k <= 2) return registry.FindKernel<se::gpu::ShortTopKKernel<2, T>>(id);
+  if (k <= 4) return registry.FindKernel<se::gpu::ShortTopKKernel<4, T>>(id);
+  if (k <= 8) return registry.FindKernel<se::gpu::ShortTopKKernel<8, T>>(id);
+  if (k <= 16) return registry.FindKernel<se::gpu::ShortTopKKernel<16, T>>(id);
+  return absl::InvalidArgumentError("Short TopK requires 1 <= K <= 16");
+}
+
 // Implementation for creating a CustomKernel for TopK operation with element
 // type `T`.
 template <typename T>
@@ -137,22 +150,42 @@ absl::StatusOr<CustomKernel> GetTypedTopK(std::string name, size_t num_elements,
                                           size_t k, size_t batch_size,
                                           absl::string_view platform_name,
                                           size_t wavefront_size) {
+  ABSL_ASSIGN_OR_RETURN(se::Platform * platform,
+                        se::PlatformManager::PlatformWithName(platform_name));
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, int32_t> ||
+                std::is_same_v<T, uint32_t> || std::is_same_v<T, half> ||
+                std::is_same_v<T, bfloat16>) {
+    if (platform_name == "ROCM" && wavefront_size == 64 && num_elements >= 16 &&
+        num_elements <= 512 && k >= 1 && k <= 16 && k <= num_elements &&
+        batch_size > 0) {
+      ABSL_ASSIGN_OR_RETURN(se::KernelLoaderSpec spec,
+                            GetShortTopKKernel<T>(k, platform->id()));
+      spec.set_kernel_args_packing(CreateTopKArgsPacking(num_elements, k));
+      // Half-width keys include a short ordinal in one 32-bit register.
+      const bool compact =
+          (std::is_same_v<T, half> || std::is_same_v<T, bfloat16>) &&
+          num_elements <= 128;
+      size_t threads_per_row = compact ? 16 : 64;
+      size_t rows_per_block =
+          compact && batch_size % 16 == 0 ? 16 : (batch_size % 4 == 0 ? 4 : 1);
+      return CustomKernel(std::move(name), std::move(spec),
+                          se::BlockDim(batch_size / rows_per_block, 1, 1),
+                          se::ThreadDim(threads_per_row, rows_per_block, 1), 0);
+    }
+  }
+  if constexpr (std::is_same_v<T, int32_t> || std::is_same_v<T, uint32_t>) {
+    return absl::InvalidArgumentError(
+        "Integer TopK requires the ROCm short-row implementation");
+  }
   constexpr size_t kMaxKVSize = sizeof(uint64_t);
-  // Allocate shmem assuming we have a full reduction.
   int shmem_size = absl::bit_ceil(k) * kMaxKVSize * wavefront_size;
   int num_threads = EstimateOptimalNumThreads(num_elements, k, batch_size);
   if (num_threads == 0) {
-    return absl::FailedPreconditionError(
-        "Invalid kernel parameters. This is likely a bug in the "
-        "TopkSpecializer.");
+    return absl::FailedPreconditionError("Invalid TopK kernel parameters");
   }
-
-  ABSL_ASSIGN_OR_RETURN(se::Platform * platform,
-                   se::PlatformManager::PlatformWithName(platform_name));
   ABSL_ASSIGN_OR_RETURN(
       se::KernelLoaderSpec spec,
       GetTopKKernelForKAndPlatformAndN<T>(k, platform->id(), num_elements));
-
   spec.set_kernel_args_packing(CreateTopKArgsPacking(num_elements, k));
   return CustomKernel(std::move(name), std::move(spec),
                       se::BlockDim(batch_size, 1, 1),
@@ -165,6 +198,12 @@ absl::StatusOr<CustomKernel> GetTopKKernel(
     std::string name, PrimitiveType dtype, size_t num_elements, size_t k,
     size_t batch_size, absl::string_view platform_name, size_t wavefront_size) {
   switch (dtype) {
+    case PrimitiveType::S32:
+      return GetTypedTopK<int32_t>(std::move(name), num_elements, k, batch_size,
+                                   platform_name, wavefront_size);
+    case PrimitiveType::U32:
+      return GetTypedTopK<uint32_t>(std::move(name), num_elements, k,
+                                    batch_size, platform_name, wavefront_size);
     case PrimitiveType::F32:
       return GetTypedTopK<float>(std::move(name), num_elements, k, batch_size,
                                  platform_name, wavefront_size);

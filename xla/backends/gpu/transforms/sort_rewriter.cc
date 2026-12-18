@@ -432,6 +432,203 @@ absl::StatusOr<HloSortInstruction*> PackF16SortPrefix(
   return packed_sort;
 }
 
+std::optional<SortPrefix> GetGfx936ShortTopkPrefix(
+    const se::DeviceDescription& device, HloSortInstruction* sort) {
+  const auto* rocm = device.gpu_compute_capability().rocm_compute_capability();
+  if (rocm == nullptr || rocm->gfx_version() != "gfx936" ||
+      SortRewriter::SortMode() != SortRewriter::Mode::kAuto ||
+      (sort->operand_count() != 1 && sort->operand_count() != 2)) {
+    return std::nullopt;
+  }
+  auto prefix = FindSortPrefix(sort);
+  if (!prefix.has_value() || prefix->k < 1 || prefix->k > 16) {
+    return std::nullopt;
+  }
+  const Shape& shape = sort->operand(0)->shape();
+  int64_t n = shape.dimensions().back();
+  if (n < 16 || n > 512 || ShapeUtil::ElementsIn(shape) == 0) {
+    return std::nullopt;
+  }
+  auto analysis = AnalyzeSortOp(*sort);
+  if (!analysis.has_value() || !analysis->descending ||
+      analysis->sort_order != SortOrderType::kDefaultOrder) {
+    return std::nullopt;
+  }
+  const auto* compare =
+      Cast<HloCompareInstruction>(sort->to_apply()->root_instruction());
+  if (compare->direction() != ComparisonDirection::kGt &&
+      compare->direction() != ComparisonDirection::kLt) {
+    return std::nullopt;
+  }
+  for (const HloInstruction* operand : sort->operands()) {
+    if (operand->shape().is_dynamic()) return std::nullopt;
+  }
+  PrimitiveType type = analysis->key_type;
+  if (type != S32 && type != U32 && type != F32 && type != F16) {
+    return std::nullopt;
+  }
+  if (sort->operand_count() == 2) {
+    const HloInstruction* indices = sort->operand(1 - analysis->key_operand);
+    if (!sort->is_stable() || indices->opcode() != HloOpcode::kIota ||
+        indices->shape().element_type() != S32 ||
+        Cast<HloIotaInstruction>(indices)->iota_dimension() !=
+            sort->sort_dimension()) {
+      return std::nullopt;
+    }
+  }
+  // F16 uses bitwise total order, preserving signed zeros and NaN payloads.
+  if (type == F16 &&
+      (sort->operand_count() != 2 ||
+       Cast<HloCompareInstruction>(sort->to_apply()->root_instruction())
+               ->order() != ComparisonOrder::kTotal)) {
+    return std::nullopt;
+  }
+  if (type == F32 && !IsCubCompatibleSort(device, sort)) return std::nullopt;
+  return prefix;
+}
+
+struct PackedBf16Topk {
+  HloInstruction* input;
+  std::vector<std::pair<HloInstruction*, int64_t>> outputs;
+};
+
+// Recognize the exact value/index representation emitted by TopkDecomposer.
+std::optional<PackedBf16Topk> MatchPackedBf16Topk(HloSortInstruction* sort,
+                                                  const SortPrefix& prefix) {
+  if (sort->operand_count() != 1 || prefix.slices.size() != 1 ||
+      sort->operand(0)->shape().element_type() != S32) {
+    return std::nullopt;
+  }
+  HloInstruction* ordered;
+  HloInstruction* iota;
+  HloInstruction* bits;
+  HloInstruction* sign_bits;
+  HloInstruction* input;
+  auto constant = [](int32_t value) {
+    return m::Broadcast(m::ConstantScalar(value));
+  };
+  if (!Match(sort->mutable_operand(0),
+             m::Xor(m::Or(m::Op(&ordered), constant(65535)), m::Iota(&iota))) ||
+      Cast<HloIotaInstruction>(iota)->iota_dimension() !=
+          sort->sort_dimension() ||
+      !Match(ordered, m::Xor(m::And(m::Op(&bits), constant(0x7fffffff)),
+                             m::ShiftRightArithmetic(m::Op(&sign_bits),
+                                                     constant(31)))) ||
+      bits != sign_bits ||
+      !Match(bits,
+             m::BitcastConvert(m::Convert(m::Op(&input).WithElementType(BF16))
+                                   .WithElementType(F32)))) {
+    return std::nullopt;
+  }
+  HloInstruction* slice = prefix.slices.front().first;
+  // Packing is removed by this rewrite.
+  std::vector<HloInstruction*> ancestors{slice};
+  absl::flat_hash_set<HloInstruction*> visited;
+  while (!ancestors.empty()) {
+    HloInstruction* op = ancestors.back();
+    ancestors.pop_back();
+    if (op == input || !visited.insert(op).second) continue;
+    if (visited.size() > 32 || !op->control_predecessors().empty() ||
+        !op->control_successors().empty()) {
+      return std::nullopt;
+    }
+    ancestors.insert(ancestors.end(), op->operands().begin(),
+                     op->operands().end());
+  }
+  PackedBf16Topk match{input, {}};
+  std::vector<HloInstruction*> pending(slice->users().begin(),
+                                       slice->users().end());
+  absl::flat_hash_set<HloInstruction*> seen;
+  while (!pending.empty()) {
+    HloInstruction* op = pending.back();
+    pending.pop_back();
+    if (!seen.insert(op).second) continue;
+    if (seen.size() > 32 || !op->control_predecessors().empty() ||
+        !op->control_successors().empty()) {
+      return std::nullopt;
+    }
+    auto selected = m::Op().Is(slice);
+    if (Match(op, m::Convert(
+                      m::BitcastConvert(
+                          m::And(m::Xor(m::And(selected, constant(0x7fffffff)),
+                                        m::ShiftRightArithmetic(selected,
+                                                                constant(31))),
+                                 constant(-65536)))
+                          .WithElementType(F32))
+                      .WithElementType(BF16))) {
+      match.outputs.emplace_back(op, 0);
+      continue;
+    }
+    if (Match(op, m::And(m::Xor(selected, constant(65535)), constant(65535)))) {
+      match.outputs.emplace_back(op, 1);
+      continue;
+    }
+    if (op->IsRoot() || op->user_count() == 0 ||
+        (op->opcode() != HloOpcode::kAnd && op->opcode() != HloOpcode::kXor &&
+         op->opcode() != HloOpcode::kShiftRightArithmetic &&
+         op->opcode() != HloOpcode::kBitcastConvert)) {
+      return std::nullopt;
+    }
+    pending.insert(pending.end(), op->users().begin(), op->users().end());
+  }
+  if (match.outputs.empty()) return std::nullopt;
+  return match;
+}
+
+absl::Status RewriteShortTopkPrefix(HloSortInstruction* sort,
+                                    const SortPrefix& prefix) {
+  auto analysis = AnalyzeSortOp(*sort);
+  TF_RET_CHECK(analysis.has_value());
+  HloComputation* comp = sort->parent();
+  if (auto packed = MatchPackedBf16Topk(sort, prefix)) {
+    Shape values_shape = ShapeUtil::ChangeElementType(
+        prefix.slices.front().first->shape(), BF16);
+    Shape indices_shape = ShapeUtil::ChangeElementType(values_shape, S32);
+    HloInstruction* selected =
+        comp->AddInstruction(HloInstruction::CreateCustomCall(
+            ShapeUtil::MakeTupleShape({values_shape, indices_shape}),
+            {packed->input}, sort->to_apply(), "__gpu$TopK", "",
+            CustomCallApiVersion::API_VERSION_TYPED_FFI));
+    selected->set_metadata(sort->metadata());
+    // Recursive cleanup is safe after matching all consumers.
+    for (const auto& [output, index] : packed->outputs) {
+      HloInstruction* replacement =
+          comp->AddInstruction(HloInstruction::CreateGetTupleElement(
+              output->shape(), selected, index));
+      ABSL_RETURN_IF_ERROR(comp->ReplaceInstruction(output, replacement));
+    }
+    return absl::OkStatus();
+  }
+  HloInstruction* keys = sort->mutable_operand(analysis->key_operand);
+  Shape values_shape = keys->shape();
+  values_shape.set_dimensions(values_shape.dimensions().size() - 1, prefix.k);
+  Shape indices_shape = ShapeUtil::ChangeElementType(values_shape, S32);
+  HloInstruction* selected =
+      comp->AddInstruction(HloInstruction::CreateCustomCall(
+          ShapeUtil::MakeTupleShape({values_shape, indices_shape}), {keys},
+          sort->to_apply(), "__gpu$TopK", "",
+          CustomCallApiVersion::API_VERSION_TYPED_FFI));
+  selected->set_metadata(sort->metadata());
+  HloInstruction* values = comp->AddInstruction(
+      HloInstruction::CreateGetTupleElement(values_shape, selected, 0));
+  HloInstruction* indices = comp->AddInstruction(
+      HloInstruction::CreateGetTupleElement(indices_shape, selected, 1));
+  for (const auto& [slice, output_index] : prefix.slices) {
+    HloInstruction* source =
+        output_index == analysis->key_operand ? values : indices;
+    ABSL_RETURN_IF_ERROR(slice->ReplaceOperandWithDifferentShape(0, source));
+  }
+  if (sort->operand_count() > 1) {
+    std::vector<HloInstruction*> users(sort->users().begin(),
+                                       sort->users().end());
+    for (HloInstruction* user : users) {
+      TF_RET_CHECK(user->user_count() == 0);
+      ABSL_RETURN_IF_ERROR(comp->RemoveInstruction(user));
+    }
+  }
+  return comp->RemoveInstruction(sort);
+}
+
 absl::StatusOr<std::vector<HloSortInstruction*>> SplitSortPrefix(
     HloSortInstruction* sort, const SortPrefix& prefix) {
   HloComputation* comp = sort->parent();
@@ -1264,6 +1461,12 @@ absl::StatusOr<bool> SortRewriter::RunOnComputation(
         original_sorts.push_back(sort);
     }
     for (HloSortInstruction* sort : original_sorts) {
+      auto short_prefix = GetGfx936ShortTopkPrefix(device_description_, sort);
+      if (short_prefix.has_value()) {
+        ABSL_RETURN_IF_ERROR(RewriteShortTopkPrefix(sort, *short_prefix));
+        changed = true;
+        continue;
+      }
       auto prefix = GetGfx936SortPrefix(device_description_, sort);
       if (!prefix.has_value()) continue;
       ABSL_ASSIGN_OR_RETURN(sort, PackF16SortPrefix(sort, *prefix));
