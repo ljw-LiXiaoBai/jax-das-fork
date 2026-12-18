@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2022 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,6 +20,7 @@ limitations under the License.
 #ifndef XLA_SERVICE_GPU_MATMUL_UTILS_H_
 #define XLA_SERVICE_GPU_MATMUL_UTILS_H_
 
+#include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -40,6 +45,14 @@ limitations under the License.
 
 namespace xla {
 namespace gpu {
+
+struct I32GemmScalars {
+  int32_t alpha;
+  int32_t beta;
+};
+
+absl::StatusOr<I32GemmScalars> GetI32GemmScalars(
+    std::complex<double> alpha, double beta);
 
 // Normalize shape to (batch, rows, columns) logical dimensions.
 absl::StatusOr<Shape> GetBatchRowColumnShape(

@@ -1,3 +1,5 @@
+# Modified by Hygon Information Technology Co., Ltd., 2026.
+
 # Copyright 2026 The OpenXLA Authors. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -35,6 +37,30 @@ package_group(
     name = "friends",
     includes = [
         "//xla:friends",
+    ],
+)
+
+xla_cc_test(
+    name = "config_assigner_pass_cpu_test",
+    srcs = ["config_assigner_pass_cpu_test.cc"],
+    deps = [
+        ":config_assigner_pass",
+        "//xla:xla_proto_cc",
+        "//xla/backends/autotuner:backends_proto_cc",
+        "//xla/backends/autotuner:codegen_backend",
+        "//xla/backends/autotuner:mock_codegen_backend",
+        "//xla/backends/gpu/autotuner:legacy_cache",
+        "//xla/backends/gpu/target_config:target_config",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/service:executable",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor:device_description_proto_cc",
+        "//xla/stream_executor:platform_id",
+        "//xla/tsl/platform:statusor",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 

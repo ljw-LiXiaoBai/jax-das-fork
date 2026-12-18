@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2026 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -50,6 +54,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/tsl/platform/env.h"
+#include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/tsl/testing/temporary_directory.h"
 #include "xla/tsl/util/proto/parse_text_proto.h"
@@ -159,6 +164,59 @@ TEST_F(AutotunerTest, AutotuneSingleSupportedConfig) {
   EXPECT_FALSE(results.empty());
   EXPECT_EQ(results[0].config.backend_config->gemm().algorithm(),
             GetAlgorithmId("only_config"));
+}
+
+TEST_F(AutotunerTest, ExcludesOnlySupportedOrOnlyCompiledFallback) {
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    ENTRY main {
+      p0 = f32[] parameter(0)
+      ROOT copy = f32[] copy(p0)
+    }
+  )"));
+  for (bool include_uncompilable_triton : {false, true}) {
+    SCOPED_TRACE(include_uncompilable_triton);
+    options_.excluded_backends = {autotuner::Backend::ROCBLAS_FISSION};
+    auto fallback = std::make_unique<MockCodegenBackend>();
+    EXPECT_CALL(*fallback, name()).WillRepeatedly(Return("rocblas_fission"));
+    EXPECT_CALL(*fallback, backend())
+        .WillRepeatedly(Return(autotuner::Backend::ROCBLAS_FISSION));
+    std::vector<std::unique_ptr<BackendConfig>> configs;
+    configs.push_back(GetTestConfig("fallback"));
+    EXPECT_CALL(*fallback, GetSupportedConfigs)
+        .WillOnce(Return(std::move(configs)));
+    std::vector<std::unique_ptr<CodegenBackend>> backends;
+    if (include_uncompilable_triton) {
+      EXPECT_CALL(*fallback, Compile(_, _)).WillOnce([] {
+        return std::unique_ptr<Executable>(std::make_unique<FakeExecutable>());
+      });
+      auto triton = std::make_unique<MockCodegenBackend>();
+      EXPECT_CALL(*triton, name()).WillRepeatedly(Return("triton"));
+      EXPECT_CALL(*triton, backend())
+          .WillRepeatedly(Return(autotuner::Backend::TRITON));
+      std::vector<std::unique_ptr<BackendConfig>> triton_configs;
+      triton_configs.push_back(GetTestConfig("triton"));
+      EXPECT_CALL(*triton, GetSupportedConfigs)
+          .WillOnce(Return(std::move(triton_configs)));
+      EXPECT_CALL(*triton, Compile(_, _))
+          .WillOnce(Return(absl::InternalError("compile failed")));
+      backends.push_back(std::move(triton));
+    }
+    backends.push_back(std::move(fallback));
+    TF_ASSERT_OK_AND_ASSIGN(auto orchestrator, CodegenOrchestrator::Create(
+                                                   std::move(backends), {}));
+    std::vector<std::unique_ptr<Profiler>> profilers;
+    profilers.push_back(std::make_unique<testing::StrictMock<MockProfiler>>());
+    TF_ASSERT_OK_AND_ASSIGN(auto autotuner,
+                            Autotuner::Create(std::move(orchestrator),
+                                              std::move(profilers), options_));
+    EXPECT_THAT(autotuner->TuneConfigs(*module,
+                                       [](const HloInstruction& instr) {
+                                         return instr.opcode() ==
+                                                HloOpcode::kCopy;
+                                       }),
+                StatusIs(absl::StatusCode::kNotFound,
+                         testing::HasSubstr("excluded from selection")));
+  }
 }
 
 TEST_F(AutotunerTest, AutotuneMultipleConfigsSelectsBest) {

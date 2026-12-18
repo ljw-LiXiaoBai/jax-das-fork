@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2022 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,6 +20,7 @@ limitations under the License.
 #include "xla/service/gpu/matmul_utils.h"
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -34,6 +39,31 @@ limitations under the License.
 namespace xla {
 namespace gpu {
 namespace {
+
+TEST(I32GemmScalarsTest, AcceptsExactBoundaries) {
+  const int32_t lo = std::numeric_limits<int32_t>::min();
+  const int32_t hi = std::numeric_limits<int32_t>::max();
+  TF_ASSERT_OK_AND_ASSIGN(const auto scalars, GetI32GemmScalars({lo, -0.0}, hi));
+  EXPECT_EQ(scalars.alpha, lo);
+  EXPECT_EQ(scalars.beta, hi);
+}
+
+TEST(I32GemmScalarsTest, RejectsNonIntegralOrNonFiniteValues) {
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (double invalid : {0.5, -1.5, inf, -inf, nan, -2147483649.0,
+                         2147483648.0}) {
+    EXPECT_EQ(GetI32GemmScalars({invalid, 0}, 1).status().code(),
+              absl::StatusCode::kInvalidArgument);
+    EXPECT_EQ(GetI32GemmScalars({1, 0}, invalid).status().code(),
+              absl::StatusCode::kInvalidArgument);
+  }
+  for (double imag : {1.0, inf, nan}) {
+    EXPECT_EQ(GetI32GemmScalars({1, imag}, 0).status().code(),
+              absl::StatusCode::kInvalidArgument);
+  }
+}
+
 
 using CanFoldTransposeOperandIntoDotTest = HloHardwareIndependentTestBase;
 

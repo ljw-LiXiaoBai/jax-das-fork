@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2026 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,6 +24,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -183,10 +188,21 @@ tsl::Future<Autotuner::Config> Autotuner::GetTunedConfig(
         "No supported configs found for HLO: ", instr->ToString()));
   }
 
+  auto select_single = [this](Config config) -> absl::StatusOr<Config> {
+    if (config.codegen_backend != nullptr &&
+        absl::c_linear_search(options_.excluded_backends,
+                              config.codegen_backend->backend())) {
+      return absl::NotFoundError(
+          absl::StrCat("Only available config has a backend excluded from "
+                       "selection: ", config.ToString()));
+    }
+    return config;
+  };
+
   if (supported_configs.size() == 1) {
     VLOG(1) << "Found only one supported config: "
             << supported_configs[0].ToString();
-    return std::move(supported_configs[0]);
+    return select_single(std::move(supported_configs[0]));
   }
 
   tsl::Future<std::vector<CodegenOrchestrator::MaybeExecutableCandidate>>
@@ -194,7 +210,7 @@ tsl::Future<Autotuner::Config> Autotuner::GetTunedConfig(
           *instr, std::move(supported_configs), thread_pool_);
 
   return std::move(maybe_candidates)
-      .Map([instr, runner_index,
+      .Map([instr, runner_index, select_single,
             this](std::vector<CodegenOrchestrator::MaybeExecutableCandidate>
                       maybe_candidates) mutable -> absl::StatusOr<Config> {
         std::vector<ConfigRunner::ExecutableCandidate> candidates;
@@ -222,7 +238,7 @@ tsl::Future<Autotuner::Config> Autotuner::GetTunedConfig(
           LogConfigProfiles(*instr, {}, compilation_failures);
           VLOG(1) << "Using the only compilable config: "
                   << candidates[0].config.ToString();
-          return std::move(candidates[0].config);
+          return select_single(std::move(candidates[0].config));
         }
 
         VLOG(1) << "Using runner " << runner_index;

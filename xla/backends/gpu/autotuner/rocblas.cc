@@ -88,9 +88,9 @@ RocblasBackend::GetSupportedConfigs(const HloInstruction& instr) {
     return configs;
   };
 
-  auto gemm_config_or =
-      GemmConfig::For(&instr, backend_config,
-                      target_config().device_description.gpu_compute_capability());
+  auto gemm_config_or = GemmConfig::For(
+      &instr, backend_config,
+      target_config().device_description.gpu_compute_capability());
   if (!gemm_config_or.ok()) {
     VLOG(1) << "RocblasBackend: cannot analyze GEMM, falling back to the "
                "default algorithm: "
@@ -99,37 +99,20 @@ RocblasBackend::GetSupportedConfigs(const HloInstruction& instr) {
   }
   GemmConfig gemm_config = *std::move(gemm_config_or);
 
-  auto create_matrix_desc = [](const se::gpu::MatrixLayout& layout)
-      -> absl::StatusOr<se::gpu::MatrixDescriptor> {
-    TF_ASSIGN_OR_RETURN(se::blas::DataType type,
-                        se::gpu::AsBlasDataType(layout.dtype));
-    return se::gpu::MatrixDescriptor{
-        /*data=*/se::DeviceAddressBase(), layout.leading_dim_stride,
-        layout.batch_stride, type,
-        // BLAS is column-major by default.
-        (layout.order == se::gpu::MatrixLayout::Order::kColumnMajor
-             ? se::blas::Transpose::kNoTranspose
-             : se::blas::Transpose::kTranspose)};
-  };
-
-  TF_ASSIGN_OR_RETURN(se::gpu::MatrixDescriptor lhs_desc,
-                      create_matrix_desc(gemm_config.lhs_layout));
-  TF_ASSIGN_OR_RETURN(se::gpu::MatrixDescriptor rhs_desc,
-                      create_matrix_desc(gemm_config.rhs_layout));
-  TF_ASSIGN_OR_RETURN(se::gpu::MatrixDescriptor output_desc_base,
-                      create_matrix_desc(gemm_config.output_layout));
-
-  se::gpu::OutputMatrixDescriptor out_desc(std::move(output_desc_base));
-  out_desc.batch_size = gemm_config.output_layout.batch_size;
-  out_desc.m = gemm_config.output_layout.num_rows;
-  out_desc.n = gemm_config.output_layout.num_cols;
-  out_desc.k = gemm_config.lhs_layout.num_cols;
+  // Use the same column-major descriptors as RunGemm, including operand swaps.
+  const auto& gpu_version =
+      target_config().device_description.gpu_compute_capability();
+  const se::DeviceAddressBase empty_buffer;
+  TF_ASSIGN_OR_RETURN(auto descriptors, gemm_config.GetMatrixDescriptors(
+                                            empty_buffer, empty_buffer,
+                                            empty_buffer, gpu_version));
+  auto& out_desc = descriptors.output;
   TF_ASSIGN_OR_RETURN(
       out_desc.compute_type,
       se::gpu::GetBlasComputationType(
           gemm_config.precision_algorithm, gemm_config.lhs_layout.dtype,
           gemm_config.output_layout.dtype, gemm_config.compute_precision,
-          target_config().device_description.gpu_compute_capability()));
+          gpu_version));
 
   se::blas::BlasSupport* blas = stream_executor()->AsBlas();
   if (blas == nullptr) {
@@ -137,9 +120,18 @@ RocblasBackend::GetSupportedConfigs(const HloInstruction& instr) {
   }
   std::vector<se::blas::AlgorithmType> algorithms;
 
-  blas->GetBlasGemmAlgorithms(stream, lhs_desc, rhs_desc, &out_desc,
-                              &gemm_config.alpha, &gemm_config.beta,
-                              &algorithms);
+  const bool int8_gemm =
+      out_desc.compute_type == se::blas::ComputationType::kI32;
+  I32GemmScalars scalars{};
+  if (int8_gemm) {
+    TF_ASSIGN_OR_RETURN(scalars,
+                        GetI32GemmScalars(gemm_config.alpha, gemm_config.beta));
+  }
+  blas->GetBlasGemmAlgorithms(
+      stream, descriptors.lhs, descriptors.rhs, &out_desc,
+      int8_gemm ? static_cast<const void*>(&scalars.alpha) : &gemm_config.alpha,
+      int8_gemm ? static_cast<const void*>(&scalars.beta) : &gemm_config.beta,
+      &algorithms);
   if (algorithms.empty()) {
     VLOG(1) << "RocblasBackend: rocBLAS reported no solutions, falling back "
                "to the default algorithm";

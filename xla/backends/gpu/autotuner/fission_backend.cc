@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -37,6 +41,7 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/service/compiler.h"
 #include "xla/service/hlo_cost_analysis.h"
+#include "xla/service/layout_normalization.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/tools/hlo_decomposer.h"
@@ -47,6 +52,55 @@ namespace xla {
 namespace gpu {
 
 namespace {
+
+// With hipBLASLt, enable only standalone non-batched INT8 dot candidates.
+bool IsInt8GemmFissionCandidate(const HloFusionInstruction& fusion) {
+  const HloInstruction* root = fusion.fused_expression_root();
+  if (!root->shape().IsArray() || !fusion.output_operand_aliasing().empty() ||
+      !fusion.parent()->caller_instructions(HloOpcode::kWhile).empty()) {
+    return false;
+  }
+  // Keep the elementwise carry epilogue in the same kernel.
+  if (root->opcode() == HloOpcode::kAdd &&
+      root->shape().element_type() == F32) {
+    for (const HloInstruction* operand : root->operands()) {
+      if (operand->opcode() == HloOpcode::kParameter) {
+        return false;
+      }
+    }
+  }
+  const HloInstruction* dot = nullptr;
+  for (const HloInstruction* instruction :
+       fusion.fused_instructions_computation()->instructions()) {
+    if (instruction->opcode() != HloOpcode::kDot) {
+      continue;
+    }
+    if (dot != nullptr) {
+      return false;
+    }
+    dot = instruction;
+  }
+  if (dot == nullptr || dot->shape().element_type() != S32 ||
+      !dot->shape().is_static() || dot->shape().dimensions().size() != 2) {
+    return false;
+  }
+  const auto& dims = dot->dot_dimension_numbers();
+  if (dims.lhs_batch_dimensions_size() != 0 ||
+      dims.lhs_contracting_dimensions_size() != 1 ||
+      dims.rhs_contracting_dimensions_size() != 1) {
+    return false;
+  }
+  for (const HloInstruction* input : dot->operands()) {
+    if (input->shape().element_type() != S8 || !input->shape().is_static() ||
+        input->shape().dimensions().size() != 2) {
+      return false;
+    }
+  }
+  return dot->operand(0)->shape().dimensions(
+             dims.lhs_contracting_dimensions(0)) %
+             4 ==
+         0;
+}
 
 // Replaces the fusion instruction with the instructions from the fissioned
 // computation.
@@ -176,8 +230,27 @@ absl::Status FissionBackend::ApplyConfig(HloInstruction& instr,
   return module->RemoveUnusedComputations();
 }
 
+bool FissionBackend::IsGfx936Int8RocblasFission(
+    const HloFusionInstruction& fusion) const {
+  const auto* rocm = target_config()
+                         .device_description.gpu_compute_capability()
+                         .rocm_compute_capability();
+  return backend() == autotuner::Backend::ROCBLAS_FISSION &&
+         rocm != nullptr && rocm->gfx_version() == "gfx936" &&
+         IsInt8GemmFissionCandidate(fusion);
+}
+
 bool FissionBackend::IsSupported(const HloInstruction& instr) {
-  return instr.opcode() == HloOpcode::kFusion;
+  const auto* fusion = DynCast<HloFusionInstruction>(&instr);
+  if (fusion == nullptr) {
+    return false;
+  }
+  if (backend() != autotuner::Backend::ROCBLAS_FISSION ||
+      (debug_options().has_xla_gpu_enable_cublaslt() &&
+       !debug_options().xla_gpu_enable_cublaslt())) {
+    return true;
+  }
+  return IsGfx936Int8RocblasFission(*fusion);
 }
 
 absl::StatusOr<std::unique_ptr<HloModule>>
@@ -196,6 +269,10 @@ FissionBackend::GetFissionedAndRewrittenModule(
   AdjustDebugOptionsForAutotuning(options);
   hlo_module->mutable_config().set_debug_options(options);
   ABSL_RETURN_IF_ERROR(rewriter_pipeline_->Run(hlo_module.get()).status());
+  if (IsGfx936Int8RocblasFission(*fusion)) {
+    // Restore canonical layouts of internal transposes so fusions use tiled transpose with BLAS physical layouts.
+    ABSL_RETURN_IF_ERROR(LayoutNormalization().Run(hlo_module.get()).status());
+  }
   return hlo_module;
 }
 

@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -89,6 +93,8 @@ class FissionBackend : public GpuCodegenBackend {
   std::string version() const override { return codegen_backend_->version(); }
 
  private:
+  bool IsGfx936Int8RocblasFission(const HloFusionInstruction& fusion) const;
+
   absl::StatusOr<std::unique_ptr<HloModule>> GetFissionedAndRewrittenModule(
       const HloInstruction& fusion_instr);
   absl::StatusOr<std::vector<HloInstruction*>> FindSupportedInstructions(

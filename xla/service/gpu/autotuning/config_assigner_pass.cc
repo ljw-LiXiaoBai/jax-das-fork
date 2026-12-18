@@ -20,6 +20,7 @@ limitations under the License.
 #include "xla/service/gpu/autotuning/config_assigner_pass.h"
 
 #include <algorithm>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <utility>
@@ -79,6 +80,26 @@ namespace gpu {
 namespace {
 
 using AutotuneDecision = Decision;
+
+constexpr autotuner::Backend kBlasFissionBackends[] = {
+    autotuner::CUBLASLT_FISSION, autotuner::HIPBLASLT_FISSION,
+    autotuner::ROCBLAS_FISSION};
+
+// Exclude disabled backends before building cache and orchestrator, covering cached and non-tuning paths.
+void RemoveExcludedBlasFissionBackends(
+    const DebugOptions& debug_options,
+    std::vector<std::unique_ptr<CodegenBackend>>& backends) {
+  if (debug_options.xla_gpu_cublas_fallback()) {
+    return;
+  }
+  backends.erase(
+      std::remove_if(backends.begin(), backends.end(),
+                     [](const std::unique_ptr<CodegenBackend>& backend) {
+                       return absl::c_linear_search(kBlasFissionBackends,
+                                                    backend->backend());
+                     }),
+      backends.end());
+}
 
 // Register spilling is currently not allowed for GEMM/Conv fusions, but allowed
 // for non-GEMM fusions. Register spilling configurations can be expensive to
@@ -341,10 +362,8 @@ Autotuner::Options GetAutotunerOptions(const DebugOptions& debug_options,
                                        bool is_buffer_check_supported) {
   Autotuner::Options autotuner_options;
   if (!debug_options.xla_gpu_cublas_fallback()) {
-    autotuner_options.excluded_backends.push_back(
-        autotuner::Backend::CUBLASLT_FISSION);
-    autotuner_options.excluded_backends.push_back(
-        autotuner::Backend::HIPBLASLT_FISSION);
+    autotuner_options.excluded_backends.assign(std::begin(kBlasFissionBackends),
+                                               std::end(kBlasFissionBackends));
   }
   autotuner_options.correctness_check_options.enable_correctness_check =
       is_buffer_check_supported && debug_options.xla_gpu_autotune_level() >= 4;
@@ -403,12 +422,17 @@ ConfigAssignerPass::GetEnabledBackends(
   }
 
   std::vector<autotuner::Backend> disabled_autotune_backends;
+  if (!debug_options.xla_gpu_cublas_fallback()) {
+    disabled_autotune_backends.assign(std::begin(kBlasFissionBackends),
+                                      std::end(kBlasFissionBackends));
+  }
   if (debug_options.xla_gpu_experimental_disable_binary_libraries()) {
     disabled_autotune_backends.push_back(autotuner::Backend::CUBLASLT);
     disabled_autotune_backends.push_back(autotuner::Backend::CUDNN);
     disabled_autotune_backends.push_back(autotuner::Backend::HIPBLASLT);
     disabled_autotune_backends.push_back(autotuner::Backend::MIOPEN);
     disabled_autotune_backends.push_back(autotuner::Backend::HIPBLASLT_FISSION);
+    disabled_autotune_backends.push_back(autotuner::Backend::ROCBLAS_FISSION);
   }
 
   const bool enable_cublaslt = !debug_options.has_xla_gpu_enable_cublaslt() ||
@@ -419,7 +443,13 @@ ConfigAssignerPass::GetEnabledBackends(
     // NOTE(ROCm): Do not disable hipblaslt backends even with
     // xla_gpu_enable_cublaslt=false since we need them for fp8
   } else {
-    disabled_autotune_backends.push_back(autotuner::Backend::ROCBLAS_FISSION);
+    const auto* rocm = target_config->device_description
+                           .gpu_compute_capability()
+                           .rocm_compute_capability();
+    // Keep rocBLAS fission candidates on gfx936 subject to INT8 GEMM admission.
+    if (rocm == nullptr || rocm->gfx_version() != "gfx936") {
+      disabled_autotune_backends.push_back(autotuner::Backend::ROCBLAS_FISSION);
+    }
   }
 
   if (debug_options.xla_gpu_autotune_level() == 0 ||
@@ -444,6 +474,12 @@ ConfigAssignerPass::GetEnabledBackends(
                      }),
       autotune_backends.end());
 
+  // Factory spans use an empty list for the default backend set.
+  if (!debug_options.xla_gpu_experimental_autotune_backends().empty() &&
+      autotune_backends.empty()) {
+    return std::vector<std::unique_ptr<CodegenBackend>>{};
+  }
+
   auto& registry = stream_executor::PlatformObjectRegistry::GetGlobalRegistry();
   ABSL_ASSIGN_OR_RETURN(const GetCodegenBackends::Type& get_codegen_backends,
                    registry.FindObject<GetCodegenBackends>(platform_id));
@@ -451,6 +487,7 @@ ConfigAssignerPass::GetEnabledBackends(
       stream_exec, device_allocator, &debug_options, compiler, target_config,
       alias_info, mlir_context, shape_size_fn, autotune_backends);
 
+  RemoveExcludedBlasFissionBackends(debug_options, backends);
   return backends;
 }
 
@@ -466,6 +503,7 @@ absl::StatusOr<std::unique_ptr<ConfigAssignerPass>> ConfigAssignerPass::Create(
     MultiProcessKeyValueStore key_value_store) {
   ABSL_ASSIGN_OR_RETURN(std::vector<std::unique_ptr<CodegenBackend>> backends,
                    get_backends_fn());
+  RemoveExcludedBlasFissionBackends(debug_options, backends);
 
   InstructionFilterFn should_assign_config_to =
       GetShouldAssignConfigToInstructionFn(debug_options, gpu_version);

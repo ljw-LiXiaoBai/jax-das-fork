@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2022 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,8 +20,11 @@ limitations under the License.
 #include "xla/service/gpu/matmul_utils.h"
 
 #include <algorithm>
+#include <cmath>
+#include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -58,6 +65,25 @@ limitations under the License.
 
 namespace xla {
 namespace gpu {
+
+absl::StatusOr<I32GemmScalars> GetI32GemmScalars(
+    std::complex<double> alpha, double beta) {
+  auto fits_i32 = [](double value) {
+    return std::isfinite(value) && std::trunc(value) == value &&
+           value >= std::numeric_limits<int32_t>::min() &&
+           value <= std::numeric_limits<int32_t>::max();
+  };
+  if (alpha.imag() != 0 || !fits_i32(alpha.real())) {
+    return absl::InvalidArgumentError(
+        "INT8 GEMM alpha must be a real, exact I32 value");
+  }
+  if (!fits_i32(beta)) {
+    return absl::InvalidArgumentError("INT8 GEMM beta must be an exact I32 value");
+  }
+  return I32GemmScalars{static_cast<int32_t>(alpha.real()),
+                       static_cast<int32_t>(beta)};
+}
+
 
 absl::StatusOr<Shape> GetBatchRowColumnShape(
     const Shape& shape, absl::Span<const int64_t> batch_dims,
@@ -1025,10 +1051,11 @@ absl::Status RunGemm(const GemmConfig& config, se::DeviceAddressBase lhs_buffer,
     }
     // TODO(tdanyluk): Investigate why don't we use the actual precision (and
     // algorithm) here? Why do we use the default?
+    TF_ASSIGN_OR_RETURN(const I32GemmScalars scalars,
+                        GetI32GemmScalars(config.alpha, config.beta));
     return DoGemmWithAlgorithm<int32_t, int8_t, int32_t>(
         desc.lhs, desc.rhs, desc.output, workspace_buffer,
-        static_cast<int32_t>(config.alpha.real()),
-        static_cast<int32_t>(config.beta), stream, PrecisionConfig::ALG_UNSET,
+        scalars.alpha, scalars.beta, stream, PrecisionConfig::ALG_UNSET,
         *algorithm, se::blas::kDefaultComputePrecision, engine_options,
         profile_result, context);
   }
