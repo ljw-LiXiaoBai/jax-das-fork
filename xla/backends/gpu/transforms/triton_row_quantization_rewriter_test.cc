@@ -2199,6 +2199,7 @@ TEST_F(TritonRowQuantizationRewriterTest,
            std::tuple<absl::string_view, absl::string_view, absl::string_view,
                       absl::string_view>{"4096", "4096", "0.000244140625",
                                          "16"},
+           {"8192", "4096", "0.000244140625", "2"},
            {"8192", "3584", "0.000279017857", "16"},
        }) {
     const std::string hlo = absl::StrReplaceAll(

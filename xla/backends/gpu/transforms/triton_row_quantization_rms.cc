@@ -225,30 +225,33 @@ absl::Status UseRowReciprocal(HloInstruction* divide) {
   return body->ReplaceInstruction(divide, quotient);
 }
 
-absl::Status TryTuneRmsQuantization(HloInstruction* quantization,
-                                    HloInstruction* divide,
-                                    const HloInstruction& scale,
-                                    RmsParameters scale_parameters,
-                                    int64_t rows, int64_t width,
-                                    int64_t orig_row_tile,
-                                    const se::DeviceDescription& device,
-                                    mlir::MLIRContext* context) {
+absl::StatusOr<bool> TryTuneRmsQuantization(HloInstruction* quantization,
+                                            HloInstruction* divide,
+                                            const HloInstruction& scale,
+                                            RmsParameters scale_parameters,
+                                            int64_t rows, int64_t width,
+                                            int64_t orig_row_tile,
+                                            const se::DeviceDescription& device,
+                                            mlir::MLIRContext* context) {
   std::optional<GpuBackendConfig> parsed = TritonBlockConfig(*quantization);
   if (!parsed.has_value() || quantization->operand_count() != 3 ||
-      !IsPlainFusion(*quantization, /*allow_backend=*/true)) {
-    return absl::OkStatus();
+      !IsPlainFusion(*quantization, /*allow_backend=*/true) ||
+      parsed->fusion_backend_config()
+          .has_fp32_rms_quantization_scale_operand()) {
+    return false;
   }
   constexpr int64_t row_tile = kRmsRowTile;
   auto& config = *parsed->mutable_fusion_backend_config()
                       ->mutable_block_level_fusion_config();
+  // Also support upstream tile feasibility directly selecting row_tile=2 with num_warps=8.
   if (!IsOriginalRmsBlockConfig(config, /*expected_rank=*/2, width,
-                                /*min_row_tile=*/row_tile + 1) ||
+                                /*min_row_tile=*/row_tile) ||
       config.output_tiles(0).sizes(0) != orig_row_tile) {
-    return absl::OkStatus();
+    return false;
   }
   HloComputation* body = quantization->fused_instructions_computation();
   if (divide->user_count() != 1) {
-    return absl::OkStatus();
+    return false;
   }
   std::optional<RmsParameters> parameters =
       MatchFp32RmsNormalization(divide->mutable_operand(0), rows, width);
@@ -257,20 +260,21 @@ absl::Status TryTuneRmsQuantization(HloInstruction* quantization,
           scale.operand(scale_parameters.input) ||
       quantization->operand(parameters->weight) !=
           scale.operand(scale_parameters.weight)) {
-    return absl::OkStatus();
+    return false;
   }
 
   // Preserve the column reduction mapping while quantizing with four Wave64 groups.
   config.mutable_output_tiles(0)->set_sizes(0, row_tile);
   config.set_num_warps(4);
   if (!SupportsTiling(*body, config, device, context)) {
-    return absl::OkStatus();
+    return false;
   }
   ABSL_RETURN_IF_ERROR(UseRowReciprocal(divide));
   parsed->mutable_fusion_backend_config()
       ->set_fp32_rms_quantization_scale_operand(
           quantization->operand_index(&scale));
-  return quantization->set_backend_config(*parsed);
+  ABSL_RETURN_IF_ERROR(quantization->set_backend_config(*parsed));
+  return true;
 }
 
 absl::StatusOr<bool> TryTuneRmsScale(HloInstruction* fusion,
@@ -308,9 +312,9 @@ absl::StatusOr<bool> TryTuneRmsScale(HloInstruction* fusion,
   constexpr int64_t row_tile = kRmsRowTile;
   auto& config = *parsed->mutable_fusion_backend_config()
                       ->mutable_block_level_fusion_config();
-  // Require the original row tile to exceed target row_tile for idempotent rewrites.
+  // Allow original row tile to equal target row_tile; actual rewrites guarantee idempotency.
   if (!IsOriginalRmsBlockConfig(config, /*expected_rank=*/1, std::nullopt,
-                                /*min_row_tile=*/row_tile + 1)) {
+                                /*min_row_tile=*/row_tile)) {
     return false;
   }
 
@@ -335,12 +339,16 @@ absl::StatusOr<bool> TryTuneRmsScale(HloInstruction* fusion,
   }
 
   const int64_t orig_row_tile = config.output_tiles(0).sizes(0);
-  // Reuse the verified eight-Wave64 reduction mapping for the scale tile.
-  config.mutable_output_tiles(0)->set_sizes(0, row_tile);
-  if (!SupportsTiling(*body, config, device, context)) {
-    return false;
+  bool changed = false;
+  if (orig_row_tile != row_tile) {
+    // Reuse the verified eight-Wave64 reduction mapping for the scale tile.
+    config.mutable_output_tiles(0)->set_sizes(0, row_tile);
+    if (!SupportsTiling(*body, config, device, context)) {
+      return false;
+    }
+    ABSL_RETURN_IF_ERROR(fusion->set_backend_config(*parsed));
+    changed = true;
   }
-  ABSL_RETURN_IF_ERROR(fusion->set_backend_config(*parsed));
   for (HloInstruction* user : fusion->users()) {
     if (!user->IsCustomFusion()) {
       continue;
@@ -349,12 +357,14 @@ absl::StatusOr<bool> TryTuneRmsScale(HloInstruction* fusion,
     HloInstruction* divide =
         MatchFp32QuantizationDivide(*user, *fusion, rows, &user_width);
     if (divide != nullptr && user_width == width) {
-      ABSL_RETURN_IF_ERROR(TryTuneRmsQuantization(
-          user, divide, *fusion, *parameters, rows, width, orig_row_tile,
-          device, context));
+      ABSL_ASSIGN_OR_RETURN(
+          bool tuned_q,
+          TryTuneRmsQuantization(user, divide, *fusion, *parameters, rows,
+                                 width, orig_row_tile, device, context));
+      changed |= tuned_q;
     }
   }
-  return true;
+  return changed;
 }
 
 bool PlainLowPrecisionRmsFusion(const I& fusion, int expected_rank,
