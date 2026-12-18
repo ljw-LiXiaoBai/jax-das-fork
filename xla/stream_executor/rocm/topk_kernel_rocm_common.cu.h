@@ -559,6 +559,156 @@ __launch_bounds__(stream_executor::gpu::kTopKMaxThreadsPerBlock, 1) __global__
       topk_k##K_VAL##_##TYPE##_##VT, stream_executor::rocm::kROCmPlatformId,  \
       (&Run<K_VAL, TYPE, VT>));
 
+
+// A 16-bit value, 14-bit ordinal and two flags fit in one register.
+template <typename, typename>
+struct PackedHalfDescending {
+  struct KVT {
+    uint32_t item;
+  };
+  static __device__ __forceinline__ bool cmp(KVT lhs, KVT rhs) {
+    return ((lhs.item | rhs.item) & 1u) == 0 && lhs.item > rhs.item;
+  }
+};
+
+__device__ __forceinline__ void StorePackedHalf(uint32_t item,
+                                                xla::half* output,
+                                                uint32_t* index) {
+  uint32_t ordered = item >> 16;
+  uint16_t bits = ordered & 0x8000u ? ordered ^ 0x8000u : ~ordered;
+  if (item & 2u) bits |= 0x8000u;
+  *reinterpret_cast<uint16_t*>(output) = bits;
+  *index = 16383u - ((item >> 2) & 0x3fffu);
+}
+
+template <size_t K, bool Final>
+__device__ __forceinline__ void SelectPackedHalfWave(
+    typename PackedHalfDescending<uint32_t, uint32_t>::KVT (&tmp)[K], int lanes,
+    typename PackedHalfDescending<uint32_t, uint32_t>::KVT* buffer,
+    xla::half* values, uint32_t* indices, int k) {
+  int lane = threadIdx.x % 64;
+  uint32_t best[K];
+#pragma unroll
+  for (int i = 0; i < K; ++i) best[i] = lane < lanes ? tmp[i].item : 0;
+  for (int out = 0; out < (Final ? k : K); ++out) {
+    uint32_t winner = best[0];
+    for (int offset = lanes / 2; offset > 0; offset /= 2) {
+      uint32_t other = GpuShuffle<ShflType::kXor>(winner, offset);
+      winner = winner > other ? winner : other;
+    }
+    if (lane == 0) {
+      if constexpr (Final)
+        StorePackedHalf(winner, values + out, indices + out);
+      else
+        buffer[out * 64] = {winner};
+    }
+    bool selected = best[0] == winner;
+#pragma unroll
+    for (int i = 0; i < K - 1; ++i) {
+      best[i] = selected ? best[i + 1] : best[i];
+    }
+    best[K - 1] = selected ? 0 : best[K - 1];
+  }
+}
+
+// Requires n == K * blockDim.x, n <= 16384 and a whole number of waves.
+template <size_t K>
+__launch_bounds__(1024, 1) __global__
+    void RunPackedHalf(xla::half* data, int n, xla::half* result,
+                       uint32_t* result_idxs, int k) {
+  auto in = data + static_cast<size_t>(n) * blockIdx.x;
+  auto out = result + static_cast<size_t>(k) * blockIdx.x;
+  auto idx = result_idxs + static_cast<size_t>(k) * blockIdx.x;
+#if defined(__gfx936__)
+  using Selector = TopK<K, uint32_t, uint32_t, PackedHalfDescending>;
+  using KVT = typename Selector::KVT;
+  Selector selector(shmem, k);
+  KVT tmp[K];
+  int has_nan = 0;
+#pragma unroll
+  for (int i = 0; i < K; ++i) {
+    uint32_t index = blockDim.x * i + threadIdx.x;
+    uint32_t bits = reinterpret_cast<const uint16_t*>(in)[index];
+    bool zero = (bits & 0x7fffu) == 0;
+    uint32_t zero_sign = zero ? bits >> 15 : 0;
+    uint32_t normal = zero ? 0 : bits;
+    uint32_t ordered =
+        normal & 0x8000u ? (~normal & 0xffffu) : normal ^ 0x8000u;
+    uint32_t nan = (bits & 0x7fffu) > 0x7c00u;
+    has_nan |= nan;
+    tmp[i] = {(ordered << 16) | ((16383u - index) << 2) | (zero_sign << 1) |
+              nan};
+  }
+#pragma unroll
+  for (int i = 0; i < K; ++i) {
+#pragma unroll
+    for (int j = i + 1; j < K; ++j) {
+      KVT a = tmp[i], b = tmp[j];
+      bool first = Selector::Trait::cmp(a, b);
+      tmp[i] = first ? a : b;
+      tmp[j] = first ? b : a;
+    }
+  }
+  constexpr int kWaveSize = 64;
+  int lane = threadIdx.x % kWaveSize;
+  int wave = threadIdx.x / kWaveSize;
+  int waves = blockDim.x / kWaveSize;
+  int wave_nan = __any(has_nan);
+  if (wave_nan) {
+    selector.Reduce(tmp, kWaveSize);
+    if (lane == 0) {
+#pragma unroll
+      for (int i = 0; i < K; ++i) {
+        selector.buffer_[i * kWaveSize + wave] = tmp[i];
+      }
+    }
+  } else {
+    SelectPackedHalfWave<K, false>(tmp, kWaveSize, selector.buffer_ + wave, out,
+                                   idx, k);
+  }
+  int* flags = reinterpret_cast<int*>(selector.buffer_ + (K - 1) * 64 + 32);
+  if (lane == 0) flags[wave] = wave_nan;
+  __syncthreads();
+  if (threadIdx.x >= kWaveSize) return;
+  int row_nan = __any(lane < waves ? flags[lane] : 0);
+#pragma unroll
+  for (int i = 0; i < K; ++i) {
+    tmp[i] = lane < waves ? selector.buffer_[i * kWaveSize + lane] : KVT{0};
+  }
+  if (row_nan) {
+    // NaN comparisons are unordered; retain the original merge tree.
+    selector.Reduce(tmp, waves);
+    if (lane == 0) {
+#pragma unroll
+      for (int i = 0; i < K; ++i) {
+        if (i < k) StorePackedHalf(tmp[i].item, out + i, idx + i);
+      }
+    }
+  } else {
+    SelectPackedHalfWave<K, true>(tmp, waves, nullptr, out, idx, k);
+  }
+
+#else
+  TopK<K, xla::half, uint16_t> selector(shmem, k);
+  selector.PerWarpTopK(in, n / blockDim.x);
+  selector.MergeTopKs(out, idx);
+#endif
+}
+
+#define REGISTER_PACKED_HALF_TOPK_KERNEL(K_VAL)                          \
+  GPU_KERNEL_REGISTRY_REGISTER_KERNEL_STATICALLY(                        \
+      PackedHalfTopKKernelRocm_K##K_VAL,                                 \
+      stream_executor::gpu::PackedHalfTopKKernel<K_VAL>,                 \
+      stream_executor::rocm::kROCmPlatformId, ([](size_t arity) {        \
+        return stream_executor::KernelLoaderSpec::                       \
+            CreateSerializableInProcessSymbolSpec(                       \
+                "packed_half_topk_k" #K_VAL,                             \
+                absl::bit_cast<void*>(&RunPackedHalf<K_VAL>),            \
+                "packed_half_topk_k" #K_VAL, arity);                     \
+      }));                                                               \
+  KERNEL_SYMBOL_REGISTRY_REGISTER_SYMBOL_STATICALLY(                     \
+      packed_half_topk_k##K_VAL, stream_executor::rocm::kROCmPlatformId, \
+      (&RunPackedHalf<K_VAL>));
 }  // namespace stream_executor::rocm
 
 #endif  // XLA_STREAM_EXECUTOR_ROCM_TOPK_KERNEL_ROCM_COMMON_CU_H_

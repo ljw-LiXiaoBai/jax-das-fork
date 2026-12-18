@@ -143,6 +143,17 @@ absl::StatusOr<se::KernelLoaderSpec> GetShortTopKKernel(size_t k,
   return absl::InvalidArgumentError("Short TopK requires 1 <= K <= 16");
 }
 
+absl::StatusOr<se::KernelLoaderSpec> GetPackedHalfTopKKernel(
+    size_t k, se::Platform::Id id) {
+  auto& registry = se::gpu::GpuKernelRegistry::GetGlobalRegistry();
+  if (k <= 1) return registry.FindKernel<se::gpu::PackedHalfTopKKernel<1>>(id);
+  if (k <= 2) return registry.FindKernel<se::gpu::PackedHalfTopKKernel<2>>(id);
+  if (k <= 4) return registry.FindKernel<se::gpu::PackedHalfTopKKernel<4>>(id);
+  if (k <= 8) return registry.FindKernel<se::gpu::PackedHalfTopKKernel<8>>(id);
+  if (k <= 16)
+    return registry.FindKernel<se::gpu::PackedHalfTopKKernel<16>>(id);
+  return absl::InvalidArgumentError("Packed FP16 TopK requires 1 <= K <= 16");
+}
 // Implementation for creating a CustomKernel for TopK operation with element
 // type `T`.
 template <typename T>
@@ -183,6 +194,19 @@ absl::StatusOr<CustomKernel> GetTypedTopK(std::string name, size_t num_elements,
   int num_threads = EstimateOptimalNumThreads(num_elements, k, batch_size);
   if (num_threads == 0) {
     return absl::FailedPreconditionError("Invalid TopK kernel parameters");
+  }
+  if constexpr (std::is_same_v<T, half>) {
+    // All thread-local candidates fit in the initial K-element list.
+    if (platform_name == "ROCM" && wavefront_size == 64 && k >= 1 && k <= 16 &&
+        num_threads >= 64 && num_elements <= 16384 &&
+        num_elements == absl::bit_ceil(k) * num_threads) {
+      ABSL_ASSIGN_OR_RETURN(se::KernelLoaderSpec spec,
+                            GetPackedHalfTopKKernel(k, platform->id()));
+      spec.set_kernel_args_packing(CreateTopKArgsPacking(num_elements, k));
+      return CustomKernel(std::move(name), std::move(spec),
+                          se::BlockDim(batch_size, 1, 1),
+                          se::ThreadDim(num_threads, 1, 1), shmem_size);
+    }
   }
   ABSL_ASSIGN_OR_RETURN(
       se::KernelLoaderSpec spec,

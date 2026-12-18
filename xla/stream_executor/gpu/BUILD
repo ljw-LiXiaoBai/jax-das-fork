@@ -1,3 +1,5 @@
+# Modified by Hygon Information Technology Co., Ltd., 2026.
+
 # Copyright 2026 The OpenXLA Authors. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -931,6 +933,7 @@ cc_library(
     name = "topk_kernel",
     hdrs = ["topk_kernel.h"],
     deps = [
+        "//xla:types",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:kernel",
     ],

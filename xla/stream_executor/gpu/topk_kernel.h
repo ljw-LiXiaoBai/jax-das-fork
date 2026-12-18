@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/kernel.h"
+#include "xla/types.h"
 namespace stream_executor::gpu {
 
 // We perform 2 32-way reductions, which means the largest number of threads per
@@ -46,6 +47,12 @@ struct TopKKernel {
 template <size_t K, typename KT>
 struct ShortTopKKernel {
   using KernelType = typename TopKKernel<K, KT, uint32_t>::KernelType;
+};
+
+// A separate entry keeps packed FP16 candidates from changing the register allocation of the general TopK kernel.
+template <size_t K>
+struct PackedHalfTopKKernel {
+  using KernelType = typename TopKKernel<K, xla::half, uint32_t>::KernelType;
 };
 
 }  // namespace stream_executor::gpu

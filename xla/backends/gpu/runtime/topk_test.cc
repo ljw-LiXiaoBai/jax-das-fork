@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,6 +24,8 @@ limitations under the License.
 #include <cstring>
 #include <functional>
 #include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -37,6 +43,7 @@ limitations under the License.
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/lib/core/status_test_util.h"
+#include "xla/tsl/platform/status_matchers.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/types.h"
@@ -228,13 +235,105 @@ TEST_P(TopKKernelTest, EnsureSerializable) {
                                                    platform->id());
 }
 
+namespace {
+
+TEST(TopKPackedHalfTest, MatchesFloatIndicesAndPreservesInputBits) {
+  auto name_or = PlatformUtil::CanonicalPlatformName("gpu");
+  ABSL_ASSERT_OK(name_or.status());
+  std::string name = std::move(name_or).value();
+  name = absl::AsciiStrToUpper(name);
+  if (name != "ROCM") GTEST_SKIP() << "F16 TopK is registered on ROCm.";
+  auto platform_or = se::PlatformManager::PlatformWithName(name);
+  ABSL_ASSERT_OK(platform_or.status());
+  se::Platform* platform = std::move(platform_or).value();
+  auto desc_or = platform->DescriptionForDevice(0);
+  ABSL_ASSERT_OK(desc_or.status());
+  auto desc = std::move(desc_or).value();
+  if (desc->rocm_compute_capability().gfx_version() != "gfx936") {
+    GTEST_SKIP() << "F32 fallback candidates are enabled on gfx936.";
+  }
+  auto executor_or = platform->ExecutorForDevice(0);
+  ABSL_ASSERT_OK(executor_or.status());
+  se::StreamExecutor* executor = std::move(executor_or).value();
+  auto stream_or = executor->CreateStream();
+  ABSL_ASSERT_OK(stream_or.status());
+  auto stream = std::move(stream_or).value();
+  for (int n : {1024, 1025, 2048, 4096, 8192, 8193, 65536}) {
+    for (int k : {1, 3, 8, 16}) {
+      SCOPED_TRACE(absl::Substitute("n=$0 k=$1", n, k));
+      constexpr int kBatch = 4;
+      std::vector<half> input(n * kBatch);
+      for (int row = 0; row < kBatch; ++row) {
+        for (int col = 0; col < n; ++col) {
+          uint16_t bits = static_cast<uint16_t>(col * 37);
+          if (row == 1) bits = 0x7c01u + col % 1023;       // All NaN payloads.
+          if (row == 2) bits = col % 2 ? 0x7c00 : 0xfc00;  // Infinities.
+          if (row == 3) bits = col % 2 ? 0x0000 : 0x8000;  // Signed zeros.
+          std::memcpy(&input[row * n + col], &bits, sizeof(bits));
+        }
+      }
+      std::vector<float> reference_input(input.begin(), input.end());
+      std::vector<half> values(k * kBatch);
+      std::vector<float> reference_values(k * kBatch);
+      std::vector<uint32_t> indices(k * kBatch), reference_indices(k * kBatch);
+      auto run = [&](const auto& source, auto& output, auto& result_indices,
+                     PrimitiveType type) {
+        using T = typename std::decay_t<decltype(source)>::value_type;
+        auto device_input = executor->AllocateArray<T>(n * kBatch, 0);
+        auto device_output = executor->AllocateArray<T>(k * kBatch, 0);
+        auto device_indices = executor->AllocateArray<uint32_t>(k * kBatch, 0);
+        ABSL_ASSERT_OK(stream->Memcpy(&device_input, source.data(),
+                                      source.size() * sizeof(T)));
+        auto custom_kernel_or = GetTopKKernel("topk", type, n, k, kBatch, name,
+                                              desc->threads_per_warp());
+        ABSL_ASSERT_OK(custom_kernel_or.status());
+        auto custom_kernel = std::move(custom_kernel_or).value();
+        se::gpu::VerifyKernelIsSerializable(custom_kernel.kernel_spec(),
+                                            platform->id());
+        auto kernel_or = executor->LoadKernel(custom_kernel.kernel_spec());
+        ABSL_ASSERT_OK(kernel_or.status());
+        auto kernel = std::move(kernel_or).value();
+        se::KernelArgsDeviceAddressArray args(
+            std::vector<se::DeviceAddressBase>(
+                {device_input, device_output, device_indices}),
+            custom_kernel.shared_memory_bytes());
+        ABSL_ASSERT_OK(kernel->Launch(custom_kernel.thread_dims(),
+                                      custom_kernel.block_dims(), stream.get(),
+                                      args));
+        ABSL_ASSERT_OK(stream->Memcpy(output.data(), device_output,
+                                      output.size() * sizeof(T)));
+        ABSL_ASSERT_OK(
+            stream->Memcpy(result_indices.data(), device_indices,
+                           result_indices.size() * sizeof(uint32_t)));
+        ABSL_ASSERT_OK(stream->BlockHostUntilDone());
+        executor->Deallocate(&device_input);
+        executor->Deallocate(&device_output);
+        executor->Deallocate(&device_indices);
+      };
+      run(reference_input, reference_values, reference_indices, F32);
+      run(input, values, indices, F16);
+      ASSERT_FALSE(HasFatalFailure());
+      EXPECT_EQ(indices, reference_indices);
+      for (int i = 0; i < k * kBatch; ++i) {
+        ASSERT_LT(indices[i], n);
+        uint16_t actual, expected;
+        std::memcpy(&actual, &values[i], sizeof(actual));
+        std::memcpy(&expected, &input[(i / k) * n + indices[i]],
+                    sizeof(expected));
+        EXPECT_EQ(actual, expected) << "output=" << i;
+      }
+    }
+  }
+}
+
+}  // namespace
 INSTANTIATE_TEST_SUITE_P(TopKTests, TopKKernelTest,
                          Combine(
                              /*n_kb=*/Values(1, 8, 12, 64, 128),
                              /*k=*/Values(1, 2, 8, 16, 7, 12),
                              /*batch_size=*/Values(1, 16, 64, 128),
                              /*offset=*/Values(0, 7, 4)),
-                         [](const auto& info) {
+                         [](const auto &info) {
                            return absl::Substitute(
                                "n$0KiB_k$1_batch_size$2_offset$3",
                                std::get<0>(info.param), std::get<1>(info.param),
@@ -242,4 +341,4 @@ INSTANTIATE_TEST_SUITE_P(TopKTests, TopKKernelTest,
                                std::get<3>(info.param));
                          });
 
-}  // namespace xla::gpu::kernel::topk
+} // namespace xla::gpu::kernel::topk
