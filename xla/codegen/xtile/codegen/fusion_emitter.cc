@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -1250,7 +1254,8 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
   const auto debug_options = fusion.GetModule()->config().debug_options();
 
   if (fusion.IsMultiOutputFusion() &&
-      !debug_options.xla_gpu_unsupported_enable_triton_multi_output_fusion()) {
+      !debug_options.xla_gpu_unsupported_enable_triton_multi_output_fusion() &&
+      !(gpu_cc && gpu::AllowsGfx936TritonMof(fusion, *gpu_cc))) {
     return absl::InvalidArgumentError("Multi-output fusion is disabled.");
   }
 

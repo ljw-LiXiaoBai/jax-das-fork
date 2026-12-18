@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 // Copyright 2026 The OpenXLA Authors. All Rights Reserved.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -262,7 +266,7 @@ message DynamicSliceConfig {
   int64 byte_stride = 3;
 }
 
-// Next id: 8
+// Next id: 17
 message FusionBackendConfig {
   // kLoop, kInput, or kOutput (from HloInstruction::FusionKind), or your own
   // custom string.
@@ -282,6 +286,24 @@ message FusionBackendConfig {
   // Only valid when kind is "__triton" or "__triton_nested_gemm_fusion". Code
   // generation of such fusions will fail if this field is not set.
   xla.xtile.BlockLevelFusionConfig block_level_fusion_config = 6;
+
+  // Field numbers used by pre-refactor, operator-specific gfx936 markers.
+  reserved 8 to 11;
+
+  // Allow a structurally matched gfx936 Triton multi-output fusion.
+  bool allow_gfx936_triton_mof = 14;
+
+  // Lower a bounded F16/BF16 to S8 conversion via I32.
+  bool lower_bounded_f16_to_s8 = 15;
+
+  // Keep the separate FP32 operations of the matched integer GEMM epilogue.
+  bool preserve_int8_gemm_accumulate_rounding = 16;
+
+  // gfx936 wide BF16 packed-scale Q/DQ can bypass the output caches.
+  bool is_wide_bf16_packed_dequantization = 12;
+
+  // The external row scale operand of the strict gfx936 FP32 RMS quantizer.
+  optional uint32 fp32_rms_quantization_scale_operand = 13;
 
   // Only valid when kind == "__custom_fusion".
   xla.xtile.CustomFusionConfig custom_fusion_config = 4;

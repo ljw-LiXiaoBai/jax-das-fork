@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -24,11 +28,13 @@ limitations under the License.
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Location.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/TypeUtilities.h"
@@ -403,6 +409,87 @@ absl::StatusOr<Value> LowerConvert(ImplicitLocOpBuilder& builder, Location loc,
 
 namespace {
 
+bool IsSplatValue(Value value, double bound) {
+  for (int i = 0; i < 2; ++i) {
+    if (auto broadcast =
+            value.getDefiningOp<mlir::stablehlo::BroadcastInDimOp>()) {
+      value = broadcast.getOperand();
+    } else if (auto convert =
+                   value.getDefiningOp<mlir::stablehlo::ConvertOp>()) {
+      if (!getElementTypeOrSelf(convert.getOperand().getType()).isBF16() ||
+          !getElementTypeOrSelf(convert.getType()).isF32()) {
+        return false;
+      }
+      value = convert.getOperand();
+    } else {
+      break;
+    }
+  }
+  mlir::DenseFPElementsAttr literal;
+  return mlir::matchPattern(value, mlir::m_Constant(&literal)) &&
+         literal.isSplat() &&
+         literal.getSplatValue<mlir::APFloat>().convertToDouble() == bound;
+}
+
+void LowerBoundedFloatToS8(mlir::stablehlo::ConvertOp convert,
+                           mlir::IRRewriter& rewriter, bool enable_f16_bf16,
+                           bool enable_f32) {
+  if (!getElementTypeOrSelf(convert.getType()).isSignlessInteger(8)) {
+    return;
+  }
+
+  Value bounded = convert.getOperand();
+  Type element_type = getElementTypeOrSelf(bounded.getType());
+  const bool skip_bf16 = element_type.isBF16();
+  const bool is_f32 = element_type.isF32();
+  if (is_f32 ? !enable_f32 : !enable_f16_bf16) {
+    return;
+  }
+  if (skip_bf16) {
+    auto narrow = bounded.getDefiningOp<mlir::stablehlo::ConvertOp>();
+    if (!narrow || !narrow->hasOneUse() ||
+        !getElementTypeOrSelf(narrow.getOperand().getType()).isF32()) {
+      return;
+    }
+    bounded = narrow.getOperand();
+  } else if (!element_type.isF16() && !is_f32) {
+    return;
+  }
+
+  auto min = bounded.getDefiningOp<mlir::stablehlo::MinOp>();
+  if (!min || !min->hasOneUse()) {
+    return;
+  }
+  Value upper = min.getRhs();
+  auto max = min.getLhs().getDefiningOp<mlir::stablehlo::MaxOp>();
+  if (!max || !max->hasOneUse() || !IsSplatValue(upper, 127.0)) {
+    return;
+  }
+  Value lower = max.getLhs();
+  Value input = max.getRhs();
+  if (!IsSplatValue(lower, -127.0)) {
+    return;
+  }
+  // Limit BF16 narrowing elision and direct F32 quantization to RNE-rounded integer paths.
+  if ((skip_bf16 || is_f32) &&
+      !input.getDefiningOp<mlir::math::RoundEvenOp>() &&
+      !input.getDefiningOp<mlir::stablehlo::RoundNearestEvenOp>()) {
+    return;
+  }
+
+  rewriter.setInsertionPoint(convert);
+  ImplicitLocOpBuilder b(convert.getLoc(), rewriter);
+  // The bounds make the conversion safe after mapping NaN to zero, as in EmitFloatToIntConvertWithClamping.
+  Value lo = mlir::arith::MaxNumFOp::create(b, input, lower);
+  Value clamped = mlir::arith::MinNumFOp::create(b, lo, upper);
+  Value is_nan =
+      mlir::arith::CmpFOp::create(b, mlir::arith::CmpFPredicate::UNO, input, input);
+  Value finite =
+      mlir::arith::SelectOp::create(b, is_nan, ZerosLike(b, clamped), clamped);
+  Value result = mlir::arith::FPToSIOp::create(b, convert.getType(), finite);
+  rewriter.replaceOp(convert, result);
+}
+
 class LowerConvertOp
     : public mlir::OpRewritePattern<mlir::stablehlo::ConvertOp> {
  public:
@@ -528,6 +615,14 @@ struct StablehloLowerToArithPass
 
   void runOnOperation() override {
     mlir::MLIRContext* mlir_context = &getContext();
+    // Match the clamp before the generic lowering rewrites its min/max.
+    if (lower_bounded_f16_to_s8 || lower_bounded_f32_to_s8) {
+      mlir::IRRewriter rewriter(mlir_context);
+      getOperation()->walk([&](mlir::stablehlo::ConvertOp op) {
+        LowerBoundedFloatToS8(op, rewriter, lower_bounded_f16_to_s8,
+                              lower_bounded_f32_to_s8);
+      });
+    }
     mlir::RewritePatternSet patterns(mlir_context);
     patterns.add<
         LowerStableHloOpToArith<mlir::stablehlo::AddOp, mlir::arith::AddFOp,

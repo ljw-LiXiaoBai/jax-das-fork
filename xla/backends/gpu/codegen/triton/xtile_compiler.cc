@@ -728,7 +728,21 @@ absl::Status LowerXTileToTriton(
     // unsupported types.
     pm.enableVerifier(/*enabled=*/false);
     pm.addPass(mlir::triton::xla::createTensorLowerToTritonPass());
-    pm.addPass(xtile::createStablehloLowerToArithPass());
+    const auto* rocm =
+        device_info.gpu_compute_capability().rocm_compute_capability();
+    const DebugOptions& debug_options = hlo_module.config().debug_options();
+    xtile::StablehloLowerToArithPassOptions arith_options;
+    const bool lower_bounded_to_s8 =
+        rocm != nullptr && rocm->gfx_version() == "gfx936" &&
+        !debug_options.xla_gpu_enable_fast_min_max();
+    arith_options.lower_bounded_f32_to_s8 = lower_bounded_to_s8;
+    arith_options.lower_bounded_f16_to_s8 =
+        lower_bounded_to_s8 &&
+        (debug_options
+             .xla_gpu_unsupported_enable_triton_multi_output_fusion() ||
+         LowersGfx936BoundedF16ToS8(
+             fusion, device_info.gpu_compute_capability()));
+    pm.addPass(xtile::createStablehloLowerToArithPass(arith_options));
     pm.addPass(mlir::triton::xla::createArithFP8ConversionToTritonPass());
     pm.addPass(xtile::createLegalizeUnsignedIntegersAsSignlessPass());
     mlir::triton::xla::StableHLOLowerToTritonPassOptions stablehlo_options;

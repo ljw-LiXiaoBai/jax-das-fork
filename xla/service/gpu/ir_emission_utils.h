@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2017 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -46,6 +50,8 @@ limitations under the License.
 
 namespace xla {
 namespace gpu {
+
+bool IsWideFp32RowDequantization(const HloInstruction& fusion);
 
 // <HLO computation fingerprint, serialized compiled object>.
 using BinaryMap = absl::flat_hash_map<std::string, std::string>;
@@ -107,6 +113,12 @@ inline constexpr absl::string_view kCustomFusionKind = "__custom_fusion";
 // string. This fusion kind will eventually subsume all usages of
 // kTritonGemmFusionKind.
 inline constexpr absl::string_view kTritonFusionKind = "__triton";
+
+bool AllowsGfx936TritonMof(
+    const HloInstruction& fusion, const se::GpuComputeCapability& gpu_cc);
+
+bool LowersGfx936BoundedF16ToS8(
+    const HloInstruction& fusion, const se::GpuComputeCapability& gpu_cc);
 
 // Used for fusions that codegen a collective.
 inline constexpr absl::string_view kTritonCollectiveFusionKind =

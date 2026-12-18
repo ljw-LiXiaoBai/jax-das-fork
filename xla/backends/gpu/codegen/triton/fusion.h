@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2026 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,6 +21,7 @@ limitations under the License.
 
 #include <memory>
 #include <optional>
+#include <string>
 
 #include "absl/functional/any_invocable.h"
 #include "absl/status/statusor.h"
@@ -95,6 +100,10 @@ class TritonFusion : public FusionInterface {
   static std::optional<LaunchConfig> GetLaunchConfig(
       const HloFusionAnalysis* analysis,
       std::optional<se::ThreadDim> thread_dims_override = std::nullopt);
+
+  // Encodes the lowering policy and effective launch configuration used by Emit.
+  static std::string KernelCacheDiscriminator(
+      const FusionBackendConfig& config);
 
   // Generates a Triton kernel for the given fusion into the provided LLVM
   // module, and returns the `TritonWrapperResult` corresponding to the

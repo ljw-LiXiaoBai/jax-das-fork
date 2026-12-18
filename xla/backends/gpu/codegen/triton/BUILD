@@ -21,6 +21,48 @@ package_group(
 )
 
 cc_library(
+    name = "gfx936_llvm_postprocess",
+    srcs = ["gfx936_llvm_postprocess.cc"],
+    hdrs = ["gfx936_llvm_postprocess.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//xla:shape_util",
+        "//xla/codegen/emitters:kernel_arguments",
+        "//xla/hlo/ir:hlo",
+        "//xla/service/gpu:backend_configs_cc",
+        "//xla/service/gpu:ir_emission_utils",
+        "//xla/service/gpu:launch_dimensions",
+        "//xla/stream_executor:device_description",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/status",
+        "@llvm-project//llvm:Core",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:ir_headers",
+    ],
+)
+
+xla_cc_test(
+    name = "gfx936_llvm_postprocess_test",
+    srcs = ["gfx936_llvm_postprocess_test.cc"],
+    deps = [
+        ":gfx936_llvm_postprocess",
+        "//xla:shape_util",
+        "//xla/codegen/emitters:kernel_arguments",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/service/gpu:backend_configs_cc",
+        "//xla/service/gpu:launch_dimensions",
+        "//xla/stream_executor:device_description",
+        "//xla/tsl/platform:statusor",
+        "@com_google_absl//absl/status",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:AsmParser",
+        "@llvm-project//llvm:Core",
+        "@llvm-project//llvm:Support",
+    ],
+)
+
+cc_library(
     name = "fusion",
     srcs = ["fusion.cc"],
     hdrs = ["fusion.h"],
@@ -30,6 +72,7 @@ cc_library(
     ],
     deps = [
         ":collective_emitter",
+        ":gfx936_llvm_postprocess",
         ":triton_kernel_source",
         ":xtile_compiler",
         "//xla:frontend_attributes",
@@ -91,8 +134,10 @@ xla_cc_test(
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/runtime:object_pool",
+        "//xla/service/gpu:backend_configs_cc",
         "//xla/service/gpu:gpu_device_info_for_tests",
         "//xla/service/gpu:hlo_fusion_analysis",
+        "//xla/service/gpu:kernel_reuse_cache",
         "//xla/service/gpu:target_constants",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:launch_dim",

@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2026 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -142,6 +146,39 @@ using llvm::SmallVector;
 using mlir::MLIRContext;
 using mlir::Value;
 using mlir::func::FuncOp;
+
+void AnnotateWideRowOutput(llvm::Function& kernel) {
+  llvm::StoreInst* output_store = nullptr;
+  if (kernel.arg_size() != 3) {
+    return;
+  }
+  for (llvm::BasicBlock& block : kernel) {
+    for (llvm::Instruction& instr : block) {
+      auto* store = llvm::dyn_cast<llvm::StoreInst>(&instr);
+      if (store == nullptr) {
+        continue;
+      }
+      if (output_store != nullptr || !store->isSimple() ||
+          store->getPointerOperand()->stripInBoundsOffsets() !=
+              kernel.getArg(2) ||
+          store->getValueOperand()->getType() !=
+              llvm::FixedVectorType::get(
+                  llvm::Type::getFloatTy(kernel.getContext()), 4)) {
+        return;
+      }
+      output_store = store;
+    }
+  }
+  if (output_store != nullptr) {
+    auto* one =
+        llvm::ConstantInt::get(llvm::Type::getInt32Ty(kernel.getContext()), 1);
+    output_store->setMetadata(
+        llvm::LLVMContext::MD_nontemporal,
+        llvm::MDNode::get(kernel.getContext(),
+                          llvm::ConstantAsMetadata::get(one)));
+    kernel.addFnAttr("amdgpu-waves-per-eu", "8,8");
+  }
+}
 
 void AddRanges(llvm::Function* func, const LaunchDimensions& launch_dims,
                llvm::Module* module) {
@@ -324,7 +361,8 @@ llvm::SmallVector<Value> MlirKernelEmitter::EmitThreadAndBlockIds(
 xla::Future<KernelDefinition<LlvmKernelSource>>
 MlirKernelFusion::EmitLlvmModule(const HloFusionInstruction& fusion,
                                  const std::string& kernel_name,
-                                 IrEmitterContext& parent_context) const {
+                                 IrEmitterContext& parent_context,
+                                 bool streaming_row_output) const {
   return CreateLLVMModule(parent_context.gpu_device_info(), fusion, kernel_name,
                           &parent_context.buffer_assignment(),
                           parent_context.kernel_compiler(),
@@ -333,7 +371,7 @@ MlirKernelFusion::EmitLlvmModule(const HloFusionInstruction& fusion,
             buffer_assignment = &parent_context.buffer_assignment(),
             &gpu_device_info = parent_context.gpu_device_info(), kernel_name,
             launch_dims = launch_dimensions(),
-            data_layout = parent_context.data_layout(),
+            data_layout = parent_context.data_layout(), streaming_row_output,
             fusion = &fusion](LlvmKernelSource source)
                -> absl::StatusOr<KernelDefinition<LlvmKernelSource>> {
         llvm::orc::ThreadSafeModule safe_module =
@@ -351,6 +389,9 @@ MlirKernelFusion::EmitLlvmModule(const HloFusionInstruction& fusion,
         AnnotateFunctionAsGpuKernel(module, kernel_func, &builder);
         ABSL_RETURN_IF_ERROR(AnnotateKernelLaunchDimensions(
             gpu_device_info, launch_dims, kernel_func, module));
+        if (streaming_row_output) {
+          AnnotateWideRowOutput(*kernel_func);
+        }
 
         ABSL_ASSIGN_OR_RETURN(
             KernelSpec kernel_spec,
@@ -368,13 +409,32 @@ AsyncThunkSequence MlirKernelFusion::Emit(
   ABSL_ASSIGN_OR_RETURN(auto args, emitters::KernelArguments::Create(
                                   ir_emitter_context.buffer_assignment(),
                                   GetDefaultBufferAlignment(), &fusion));
+  const auto& device = ir_emitter_context.gpu_device_info();
+  const auto* rocm = device.gpu_compute_capability().rocm_compute_capability();
+  bool streaming_row_output = false;
+  if (rocm != nullptr && rocm->gfx_version() == "gfx936" &&
+      device.threads_per_warp() == 64 && emitter_->unroll_factor() == 4 &&
+      IsWideFp32RowDequantization(fusion)) {
+    const LaunchDimensions dims = launch_dimensions();
+    const auto& grid = dims.block_counts();
+    const auto& block = dims.thread_counts_per_block();
+    constexpr int64_t kColumnsPerBlock = 256 * 4;
+    streaming_row_output =
+        block.x == 256 && block.y == 1 && block.z == 1 && grid.y == 1 &&
+        grid.z == 1 && fusion.shape().dimensions(1) % kColumnsPerBlock == 0 &&
+        grid.x == ShapeUtil::ElementsIn(fusion.shape()) / kColumnsPerBlock &&
+        args.args().size() == 3 && !args.args()[0].written() &&
+        !args.args()[1].written() && !args.args()[2].aliased();
+  }
   auto [future_entry, cached] = ir_emitter_context.kernel_cache().GetWithStatus(
       fusion.fused_instructions_computation(), args.args(),
-      /*discriminator=*/"MlirKernelFusion",
+      streaming_row_output ? "MlirKernelFusion:gfx936:wide-row-output:8,8"
+                           : "MlirKernelFusion",
       [&]() -> xla::Future<KernelReuseCache::Entry> {
         std::string kernel_name = ir_emitter_context.GetSanitizedUniqueName(
             std::string(fusion.name()));
-        return EmitLlvmModule(fusion, kernel_name, ir_emitter_context)
+        return EmitLlvmModule(fusion, kernel_name, ir_emitter_context,
+                              streaming_row_output)
             .Map([&ir_emitter_context, &fusion,
                   kernel_name = std::move(kernel_name)](
                      KernelDefinition<LlvmKernelSource> kernel_def) mutable

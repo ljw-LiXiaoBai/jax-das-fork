@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2020 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -25,6 +29,7 @@ limitations under the License.
 #include "absl/container/inlined_vector.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -68,6 +73,122 @@ class IrEmissionUtilsTest : public HloHardwareIndependentTestBase {
 };
 
 using InlinedVector = absl::InlinedVector<int64_t, 3>;
+
+TEST_F(IrEmissionUtilsTest, WideFp32RowDequantizationRequiresExactDataflow) {
+  constexpr absl::string_view hlo = R"(
+    body {
+      x = f32[8192,8192]{1,0} parameter(0)
+      s = f32[8192,1]{1,0} parameter(1)
+      row = f32[8192]{0} bitcast(s)
+      scales = f32[8192,8192]{1,0} broadcast(row), dimensions={0}
+      lo_scalar = f32[] constant(-127)
+      hi_scalar = f32[] constant(127)
+      zero_scalar = f32[] constant(0)
+      lo = f32[8192,8192]{1,0} broadcast(lo_scalar), dimensions={}
+      hi = f32[8192,8192]{1,0} broadcast(hi_scalar), dimensions={}
+      zero = f32[8192,8192]{1,0} broadcast(zero_scalar), dimensions={}
+      quotient = f32[8192,8192]{1,0} divide(x, scales)
+      rounded = f32[8192,8192]{1,0} round-nearest-even(quotient)
+      clipped = f32[8192,8192]{1,0} clamp(lo, rounded, hi)
+      magnitude = f32[8192,8192]{1,0} abs(clipped)
+      positive = pred[8192,8192]{1,0} compare(magnitude, zero), direction=GT
+      normalized = f32[8192,8192]{1,0} select(positive, clipped, zero)
+      ROOT out = f32[8192,8192]{1,0} multiply(normalized, scales)
+    }
+    ENTRY main {
+      x = f32[8192,8192]{1,0} parameter(0)
+      s = f32[8192,1]{1,0} parameter(1)
+      ROOT out = f32[8192,8192]{1,0} fusion(x, s), kind=kLoop, calls=body
+    }
+  )";
+  auto matches = [&](absl::string_view text, bool fast_math = false) {
+    auto parsed = ParseAndReturnVerifiedModule(text);
+    EXPECT_TRUE(parsed.ok()) << parsed.status();
+    if (!parsed.ok()) {
+      return false;
+    }
+    auto& options = (*parsed)->mutable_config().mutable_debug_options();
+    options.set_xla_enable_fast_math(fast_math);
+    options.set_xla_gpu_ftz(false);
+    options.set_xla_gpu_enable_fast_min_max(false);
+    return IsWideFp32RowDequantization(
+        *(*parsed)->entry_computation()->root_instruction());
+  };
+  EXPECT_TRUE(matches(hlo));
+  EXPECT_FALSE(matches(hlo, /*fast_math=*/true));
+  EXPECT_FALSE(matches(absl::StrReplaceAll(hlo, {{"8192", "4096"}})));
+  EXPECT_FALSE(
+      matches(absl::StrReplaceAll(hlo, {{"constant(0)", "constant(-0.0)"}})));
+  EXPECT_FALSE(matches(
+      absl::StrReplaceAll(hlo, {{"constant(-127)", "constant(-128)"}})));
+  EXPECT_FALSE(matches(absl::StrReplaceAll(
+      hlo,
+      {{"multiply(normalized, scales)", "multiply(normalized, quotient)"}})));
+}
+
+TEST_F(IrEmissionUtilsTest, Gfx936CapabilitiesAreIndependentAndRequireTritonMof) {
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    body {
+      x = f16[2] parameter(0)
+      y = s8[2] convert(x)
+      ROOT pair = (s8[2], f16[2]) tuple(y, x)
+    }
+    loop_body {
+      x = f16[2] parameter(0)
+      y = s8[2] convert(x)
+      ROOT pair = (s8[2], f16[2]) tuple(y, x)
+    }
+    single {
+      x = f16[2] parameter(0)
+      ROOT y = s8[2] convert(x)
+    }
+    ENTRY main {
+      x = f16[2] parameter(0)
+      loop = (s8[2], f16[2]) fusion(x), kind=kLoop, calls=loop_body
+      custom_single = s8[2] fusion(x), kind=kCustom, calls=single
+      ROOT custom = (s8[2], f16[2]) fusion(x), kind=kCustom, calls=body
+    })"));
+  const se::GpuComputeCapability gfx936(se::RocmComputeCapability{"gfx936"});
+  const se::GpuComputeCapability gfx938(se::RocmComputeCapability{"gfx938"});
+  auto* fusion = module->entry_computation()->root_instruction();
+  EXPECT_FALSE(AllowsGfx936TritonMof(*fusion, gfx936));
+  EXPECT_FALSE(LowersGfx936BoundedF16ToS8(*fusion, gfx936));
+  GpuBackendConfig backend;
+  auto* config = backend.mutable_fusion_backend_config();
+  config->set_kind("__triton");
+  config->mutable_block_level_fusion_config();
+  config->set_allow_gfx936_triton_mof(true);
+  ASSERT_TRUE(fusion->set_backend_config(backend).ok());
+  EXPECT_TRUE(AllowsGfx936TritonMof(*fusion, gfx936));
+  EXPECT_FALSE(LowersGfx936BoundedF16ToS8(*fusion, gfx936));
+
+  config->set_allow_gfx936_triton_mof(false);
+  config->set_lower_bounded_f16_to_s8(true);
+  ASSERT_TRUE(fusion->set_backend_config(backend).ok());
+  EXPECT_FALSE(AllowsGfx936TritonMof(*fusion, gfx936));
+  EXPECT_TRUE(LowersGfx936BoundedF16ToS8(*fusion, gfx936));
+
+  config->set_allow_gfx936_triton_mof(true);
+  for (auto* op : module->entry_computation()->instructions()) {
+    if (op->opcode() == HloOpcode::kFusion && op != fusion) {
+      ASSERT_TRUE(op->set_backend_config(backend).ok());
+      EXPECT_FALSE(AllowsGfx936TritonMof(*op, gfx936));
+      EXPECT_FALSE(LowersGfx936BoundedF16ToS8(*op, gfx936));
+    }
+  }
+  ASSERT_TRUE(fusion->set_backend_config(backend).ok());
+  EXPECT_FALSE(AllowsGfx936TritonMof(*fusion, gfx938));
+  EXPECT_FALSE(LowersGfx936BoundedF16ToS8(*fusion, gfx938));
+  config->set_kind("__custom_fusion");
+  ASSERT_TRUE(fusion->set_backend_config(backend).ok());
+  EXPECT_FALSE(AllowsGfx936TritonMof(*fusion, gfx936));
+  EXPECT_FALSE(LowersGfx936BoundedF16ToS8(*fusion, gfx936));
+  config->set_kind("__triton");
+  config->clear_block_level_fusion_config();
+  ASSERT_TRUE(fusion->set_backend_config(backend).ok());
+  EXPECT_FALSE(AllowsGfx936TritonMof(*fusion, gfx936));
+  EXPECT_FALSE(LowersGfx936BoundedF16ToS8(*fusion, gfx936));
+}
 
 TEST_F(IrEmissionUtilsTest, FindTiledLogicalTranspose) {
   const char* hlo = R"(

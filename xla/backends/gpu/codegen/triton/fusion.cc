@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -26,10 +30,12 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
@@ -41,6 +47,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
 #include "xla/backends/gpu/codegen/triton/collective_emitter.h"
+#include "xla/backends/gpu/codegen/triton/gfx936_llvm_postprocess.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
 #include "xla/backends/gpu/runtime/collective_kernel_thunk.h"
@@ -216,6 +223,32 @@ AsyncThunkSequence TritonFusion::Emit(
       .Map(std::move(emit_args.emit_thunk));
 }
 
+std::string TritonFusion::KernelCacheDiscriminator(
+    const FusionBackendConfig& config) {
+  const int markers =
+      static_cast<int>(config.allow_gfx936_triton_mof()) |
+      (static_cast<int>(config.lower_bounded_f16_to_s8()) << 1) |
+      (static_cast<int>(config.preserve_int8_gemm_accumulate_rounding()) << 2) |
+      (static_cast<int>(config.is_wide_bf16_packed_dequantization()) << 3) |
+      (static_cast<int>(config.has_fp32_rms_quantization_scale_operand()) << 4);
+  if (!config.has_block_level_fusion_config() && markers == 0) {
+    return "TritonFusion";
+  }
+  const auto& block = config.block_level_fusion_config();
+  // Preserve proto output/dimension order and normalized emitter parameters; store the fingerprint as valid UTF-8.
+  auto effective = BlockLevelParameters::FromBlockLevelFusionConfig(block)
+                       .ToBlockLevelFusionConfig();
+  if (block.group_size() > 1) {
+    effective.set_group_size(block.group_size());
+  }
+  return absl::StrCat(
+      "TritonFusion:v3:", markers, ":", config.has_block_level_fusion_config(),
+      ":", absl::BytesToHexString(effective.SerializeAsString()),
+      config.has_fp32_rms_quantization_scale_operand()
+          ? absl::StrCat(":", config.fp32_rms_quantization_scale_operand())
+          : "");
+}
+
 xla::Future<TritonFusion::EmitResult> TritonFusion::Emit(
     IrEmitterContext& ir_emitter_context, const HloFusionInstruction& fusion,
     const HloInstruction* instr_override,
@@ -304,13 +337,25 @@ xla::Future<TritonFusion::EmitResult> TritonFusion::Emit(
                                              sanitized_kernel_impl_name,
                                              /*keep_scratch=*/false));
 
+          if (gpu_backend_config.fusion_backend_config()
+                  .preserve_int8_gemm_accumulate_rounding() &&
+              kernel->arg_size() != kernel_arguments.args().size()) {
+            return absl::InvalidArgumentError(
+                "Marked int8 GEMM accumulate LLVM argument count mismatch");
+          }
           AnnotateAttrsIfUnset(kernel_arguments, *kernel);
+          ABSL_RETURN_IF_ERROR(PreserveInt8GemmAccumulateSemantics(
+              gpu_backend_config.fusion_backend_config(), *fusion,
+              kernel_arguments, *kernel));
           PopulateNvvmAnnotations(local_module.getModuleUnlocked(), kernel,
                                   triton_wrapper_result);
 
           ABSL_RETURN_IF_ERROR(AnnotateKernelLaunchDimensions(
               gpu_device_info, launch_dimensions, kernel,
               local_module.getModuleUnlocked()));
+          ApplyGfx936QuantizationHints(
+              gpu_backend_config.fusion_backend_config(), gpu_device_info,
+              launch_dimensions, kernel_arguments, *kernel);
 
           return kernel_compiler
               ->CompileToTargetBinary(LlvmKernelSource{std::move(local_module)})
@@ -331,10 +376,11 @@ xla::Future<TritonFusion::EmitResult> TritonFusion::Emit(
         });
   };
 
+  std::string discriminator =
+      KernelCacheDiscriminator(analysis_.fusion_backend_config());
   auto [status_or_entry, was_cached] =
       ir_emitter_context.kernel_cache().GetWithStatus(
-          hlo_computation, kernel_arguments.args(),
-          /*discriminator=*/"TritonFusion", generate);
+          hlo_computation, kernel_arguments.args(), discriminator, generate);
   return status_or_entry.Map([kernel_arguments = std::move(kernel_arguments)](
                                  const KernelReuseCache::Entry* entry) mutable
                                  -> absl::StatusOr<EmitResult> {

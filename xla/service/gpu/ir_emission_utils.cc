@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2017 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,6 +20,7 @@ limitations under the License.
 #include "xla/service/gpu/ir_emission_utils.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -49,6 +54,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/permutation_util.h"
@@ -69,6 +75,131 @@ limitations under the License.
 
 namespace xla {
 namespace gpu {
+
+bool IsWideFp32RowDequantization(const HloInstruction& fusion) {
+  const Shape& shape = fusion.shape();
+  if (!fusion.IsLoopFusion() || fusion.operand_count() != 2 ||
+      fusion.HasSideEffect() || fusion.HasControlDependencies() ||
+      fusion.has_sharding() || !fusion.frontend_attributes().map().empty() ||
+      !fusion.output_operand_aliasing().empty() ||
+      shape.element_type() != F32 || !shape.is_static() ||
+      shape.dimensions().size() != 2 ||
+      !ShapeUtil::Equal(shape, ShapeUtil::MakeShape(F32, shape.dimensions()))) {
+    return false;
+  }
+  constexpr int64_t kMinElements = 256 * 1024 * 1024 / sizeof(float);
+  const int64_t rows = shape.dimensions(0);
+  const int64_t columns = shape.dimensions(1);
+  if (columns < 32 * 1024 / sizeof(float) ||
+      rows <= (kMinElements - 1) / columns) {
+    return false;
+  }
+  const auto& options = fusion.GetModule()->config().debug_options();
+  if (options.xla_enable_fast_math() || options.xla_gpu_ftz() ||
+      options.xla_gpu_enable_fast_min_max()) {
+    return false;
+  }
+  bool has_alias = false;
+  fusion.GetModule()->input_output_alias_config().ForEachAlias(
+      [&](const auto&, const auto&) { has_alias = true; });
+  const HloComputation* body = fusion.fused_instructions_computation();
+  const HloInstruction* root = body->root_instruction();
+  if (has_alias || body->caller_instructions().size() != 1 ||
+      root->opcode() != HloOpcode::kMultiply ||
+      !absl::c_all_of(body->instructions(), [&](const HloInstruction* instr) {
+        return (instr == root || instr->user_count() != 0) &&
+               !instr->HasControlDependencies() && !instr->has_sharding() &&
+               !instr->has_backend_config() &&
+               instr->frontend_attributes().map().empty();
+      })) {
+    return false;
+  }
+  auto splat = [](const HloInstruction* op, double expected) {
+    if (op->opcode() != HloOpcode::kBroadcast || !op->dimensions().empty()) {
+      return false;
+    }
+    const HloInstruction* scalar = op->operand(0);
+    if (scalar->opcode() != HloOpcode::kConstant ||
+        scalar->shape().element_type() != F32 ||
+        !ShapeUtil::IsScalar(scalar->shape())) {
+      return false;
+    }
+    const auto value = scalar->literal().GetAsDouble({});
+    return value == expected && (expected != 0 || !std::signbit(*value));
+  };
+  const HloInstruction* select = root->operand(0);
+  const HloInstruction* broadcast = root->operand(1);
+  if (select->opcode() == HloOpcode::kBroadcast) {
+    std::swap(select, broadcast);
+  }
+  if (select->opcode() != HloOpcode::kSelect ||
+      broadcast->opcode() != HloOpcode::kBroadcast ||
+      broadcast->dimensions().size() != 1 || broadcast->dimensions(0) != 0 ||
+      !splat(select->operand(2), 0)) {
+    return false;
+  }
+  const HloInstruction* scale = broadcast->operand(0);
+  if (!ShapeUtil::Equal(scale->shape(), ShapeUtil::MakeShape(F32, {rows}))) {
+    return false;
+  }
+  if (scale->opcode() == HloOpcode::kBitcast) {
+    scale = scale->operand(0);
+    if (!ShapeUtil::Equal(scale->shape(),
+                          ShapeUtil::MakeShape(F32, {rows, 1}))) {
+      return false;
+    }
+  }
+  const HloInstruction* clamp = select->operand(1);
+  const HloInstruction* compare = select->operand(0);
+  if (scale->opcode() != HloOpcode::kParameter ||
+      compare->opcode() != HloOpcode::kCompare ||
+      compare->comparison_direction() != ComparisonDirection::kGt ||
+      compare->comparison_order() != ComparisonOrder::kPartial ||
+      compare->operand(0)->opcode() != HloOpcode::kAbs ||
+      compare->operand(0)->operand(0) != clamp ||
+      !splat(compare->operand(1), 0) || clamp->opcode() != HloOpcode::kClamp ||
+      !splat(clamp->operand(0), -127) || !splat(clamp->operand(2), 127) ||
+      clamp->operand(1)->opcode() != HloOpcode::kRoundNearestEven) {
+    return false;
+  }
+  const HloInstruction* divide = clamp->operand(1)->operand(0);
+  return divide->opcode() == HloOpcode::kDivide &&
+         divide->operand(1) == broadcast &&
+         divide->operand(0)->opcode() == HloOpcode::kParameter &&
+         ShapeUtil::Equal(divide->operand(0)->shape(), shape);
+}
+
+namespace {
+
+bool HasGfx936TritonMofCapability(
+    const HloInstruction& fusion, const se::GpuComputeCapability& gpu_cc,
+    bool (FusionBackendConfig::*capability)() const) {
+  const auto* rocm = gpu_cc.rocm_compute_capability();
+  if (rocm == nullptr || rocm->gfx_version() != "gfx936" ||
+      !fusion.IsCustomFusion() || !fusion.IsMultiOutputFusion() ||
+      !fusion.has_backend_config()) {
+    return false;
+  }
+  auto backend = fusion.backend_config<GpuBackendConfig>();
+  return backend.ok() &&
+         backend->fusion_backend_config().kind() == kTritonFusionKind &&
+         backend->fusion_backend_config().has_block_level_fusion_config() &&
+         (backend->fusion_backend_config().*capability)();
+}
+
+}  // namespace
+
+bool AllowsGfx936TritonMof(
+    const HloInstruction& fusion, const se::GpuComputeCapability& gpu_cc) {
+  return HasGfx936TritonMofCapability(
+      fusion, gpu_cc, &FusionBackendConfig::allow_gfx936_triton_mof);
+}
+
+bool LowersGfx936BoundedF16ToS8(
+    const HloInstruction& fusion, const se::GpuComputeCapability& gpu_cc) {
+  return HasGfx936TritonMofCapability(
+      fusion, gpu_cc, &FusionBackendConfig::lower_bounded_f16_to_s8);
+}
 
 bool IsGpublasLtSupportedGroupedMatMul(const HloInstruction& instr) {
   if (instr.opcode() == HloOpcode::kRaggedDot) {

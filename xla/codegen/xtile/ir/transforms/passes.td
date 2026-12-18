@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -44,6 +48,12 @@ def StablehloLowerToArithPass : Pass<"stablehlo-lower-to-arith"> {
   let description = [{
     This pass lowers stablehlo ops to arith ops.
   }];
+  let options = [
+    Option<"lower_bounded_f16_to_s8", "lower-bounded-f16-to-s8", "bool",
+           "false", "Use a direct signed conversion for F16 or integral F32 narrowed to BF16, clamped to [-127, 127].">,
+    Option<"lower_bounded_f32_to_s8", "lower-bounded-f32-to-s8", "bool",
+           "false", "Use a direct signed conversion for rounded F32 clamped to [-127, 127].">,
+  ];
   let dependentDialects = [
     "mlir::arith::ArithDialect",
     "mlir::math::MathDialect",
