@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,9 +20,11 @@ limitations under the License.
 #include "xla/backends/gpu/transforms/algebraic_simplifier.h"
 
 #include <string>
+#include <utility>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/filecheck.h"
@@ -28,6 +34,7 @@ limitations under the License.
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/tsl/platform/status_matchers.h"
 #include "xla/tsl/platform/statusor.h"
 
 namespace xla::gpu {
@@ -44,6 +51,258 @@ class GpuAlgebraicSimplifierTest : public HloHardwareIndependentTestBase {
     return se::CudaComputeCapability::Hopper();
   }
 };
+
+TEST_F(GpuAlgebraicSimplifierTest, DirectDepthwiseAfterLayoutAssignment) {
+  constexpr absl::string_view hlo = R"(
+HloModule depthwise
+ENTRY main {
+  image = TYPE[BATCH,64,56,56]{3,2,1,0} parameter(0)
+  filter = TYPE[64,1,3,3]{3,2,1,0} parameter(1)
+  conv = (TYPE[BATCH,64,OUT,OUT]{3,2,1,0}, u8[0]{0}) custom-call(image, filter),
+    window={size=3x3 WINDOW}, dim_labels=bf01_oi01->bf01, feature_group_count=64,
+    custom_call_target="__cudnn$convForward",
+    backend_config={"cudnn_conv_backend_config":{"conv_result_scale":1}}
+  ROOT result = TYPE[BATCH,64,OUT,OUT]{3,2,1,0} get-tuple-element(conv), index=0
+})";
+  struct {
+    const char* gfx;
+    absl::string_view type, batch, width, window;
+    bool layout_sensitive, force_nchw, direct;
+  } cases[] = {
+      {"gfx936", "bf16", "16", "56", "pad=1_1x1_1", true, false, true},
+      {"gfx936", "f16", "16", "56", "pad=1_1x1_1", true, false, true},
+      {"gfx936", "f32", "16", "56", "pad=1_1x1_1", true, false, false},
+      {"gfx936", "f16", "8", "56", "pad=1_1x1_1", true, false, false},
+      {"gfx936", "f16", "16", "28", "stride=2x2 pad=1_1x1_1", true, false,
+       false},
+      {"gfx936", "f16", "16", "56", "pad=1_1x1_1", false, false, false},
+      {"gfx936", "f16", "16", "56", "pad=1_1x1_1", true, true, false},
+      {"gfx938", "f16", "16", "56", "pad=1_1x1_1", true, false, false},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.type);
+    SCOPED_TRACE(test.batch);
+    SCOPED_TRACE(test.window);
+    SCOPED_TRACE(test.gfx);
+    SCOPED_TRACE(test.layout_sensitive);
+    SCOPED_TRACE(test.force_nchw);
+    auto parsed = ParseAndReturnVerifiedModule(
+        absl::StrReplaceAll(hlo, {{"TYPE", test.type},
+                                  {"BATCH", test.batch},
+                                  {"OUT", test.width},
+                                  {"WINDOW", test.window}}));
+    ASSERT_THAT(parsed.status(), absl_testing::IsOk());
+    auto module = std::move(parsed).value();
+    module->mutable_config()
+        .mutable_debug_options()
+        .set_xla_gpu_force_conv_nchw(test.force_nchw);
+    AlgebraicSimplifierOptions options;
+    options.set_is_layout_sensitive(test.layout_sensitive);
+    auto capability =
+        se::GpuComputeCapability{se::RocmComputeCapability{test.gfx}};
+    ASSERT_THAT(
+        GpuAlgebraicSimplifier(options, capability).Run(module.get()).status(),
+        absl_testing::IsOk());
+    EXPECT_THAT(verifier().Run(module.get()).status(), absl_testing::IsOk());
+    const HloInstruction* result =
+        module->entry_computation()->root_instruction();
+    if (!test.direct) {
+      EXPECT_THAT(result, GmockMatch(m::GetTupleElement(m::CustomCall(), 0)));
+      continue;
+    }
+    ASSERT_TRUE(result->IsLoopFusion());
+    EXPECT_EQ(result->fused_expression_root()->opcode(), HloOpcode::kConvert);
+    int products = 0;
+    for (const HloInstruction* op :
+         result->fused_instructions_computation()->instructions()) {
+      EXPECT_TRUE(op->shape().has_layout()) << op->ToString();
+      products += op->opcode() == HloOpcode::kMultiply;
+    }
+    EXPECT_EQ(products, 9);
+    for (const HloInstruction* op :
+         module->entry_computation()->instructions()) {
+      EXPECT_NE(op->opcode(), HloOpcode::kCustomCall);
+    }
+  }
+}
+
+constexpr absl::string_view kBoundedS8RoundTrip = R"(
+HloModule bounded_round_trip
+ENTRY main {
+  x = f32[64]{0} parameter(0)
+  rounded = f32[64]{0} round-nearest-even(x)
+  lo = f32[] constant(-127)
+  hi = f32[] constant(127)
+  lower = f32[64]{0} broadcast(lo), dimensions={}
+  upper = f32[64]{0} broadcast(hi), dimensions={}
+  clamped = f32[64]{0} clamp(lower, rounded, upper)
+  q = s8[64]{0} convert(clamped)
+  ROOT deq = f32[64]{0} convert(q)
+})";
+
+TEST_F(GpuAlgebraicSimplifierTest, FoldsBoundedS8RoundTripOnGfx936) {
+  auto parsed = ParseAndReturnVerifiedModule(kBoundedS8RoundTrip);
+  ASSERT_THAT(parsed.status(), absl_testing::IsOk());
+  auto module = std::move(parsed).value();
+  AlgebraicSimplifierOptions options;
+  options.set_is_layout_sensitive(true);
+  const se::GpuComputeCapability gfx936(se::RocmComputeCapability{"gfx936"});
+  EXPECT_THAT(GpuAlgebraicSimplifier(options, gfx936).Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), absl_testing::IsOk());
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Select(m::Compare(m::Abs(m::Clamp()), m::Broadcast()),
+                           m::Clamp(), m::Broadcast())));
+}
+
+TEST_F(GpuAlgebraicSimplifierTest, PreservesLiveS8OutputOfRoundTrip) {
+  std::string hlo(kBoundedS8RoundTrip);
+  hlo.replace(hlo.find("ROOT deq"), 8, "deq");
+  hlo.insert(hlo.rfind('}'),
+             "  ROOT result = (f32[64]{0}, s8[64]{0}) tuple(deq, q)\n");
+  auto parsed = ParseAndReturnVerifiedModule(hlo);
+  ASSERT_THAT(parsed.status(), absl_testing::IsOk());
+  auto module = std::move(parsed).value();
+  AlgebraicSimplifierOptions options;
+  options.set_is_layout_sensitive(true);
+  const se::GpuComputeCapability gfx936(se::RocmComputeCapability{"gfx936"});
+  ASSERT_THAT(
+      GpuAlgebraicSimplifier(options, gfx936).Run(module.get()).status(),
+      absl_testing::IsOk());
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Tuple(m::Convert(m::Convert()), m::Convert())));
+}
+
+TEST_F(GpuAlgebraicSimplifierTest, HoistsBf16ScaleBeforeBoundedRoundTrip) {
+  auto parsed = ParseAndReturnVerifiedModule(R"(
+HloModule bf16_round_trip
+ENTRY main {
+  x = bf16[8192,2048]{1,0} parameter(0)
+  scale = bf16[8192]{0} parameter(1)
+  values = f32[8192,2048]{1,0} convert(x)
+  scale_f32 = f32[8192]{0} convert(scale)
+  scale_rows = f32[8192,2048]{1,0} broadcast(scale_f32), dimensions={0}
+  quotient = f32[8192,2048]{1,0} divide(values, scale_rows)
+  rounded = f32[8192,2048]{1,0} round-nearest-even(quotient)
+  lo = bf16[] constant(-127)
+  hi = bf16[] constant(127)
+  lo_f32 = f32[] convert(lo)
+  hi_f32 = f32[] convert(hi)
+  lower = f32[8192,2048]{1,0} broadcast(lo_f32), dimensions={}
+  upper = f32[8192,2048]{1,0} broadcast(hi_f32), dimensions={}
+  clamp = f32[8192,2048]{1,0} clamp(lower, rounded, upper)
+  narrowed = bf16[8192,2048]{1,0} convert(clamp)
+  q = s8[8192,2048]{1,0} convert(narrowed)
+  ROOT deq = f32[8192,2048]{1,0} convert(q)
+})");
+  ASSERT_THAT(parsed.status(), absl_testing::IsOk());
+  auto module = std::move(parsed).value();
+  AlgebraicSimplifierOptions options;
+  options.set_is_layout_sensitive(true);
+  const se::GpuComputeCapability gfx936(se::RocmComputeCapability{"gfx936"});
+  ASSERT_THAT(GpuAlgebraicSimplifier(options, gfx936).Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), absl_testing::IsOk());
+
+  HloInstruction* reciprocal = nullptr;
+  auto scaled_values = m::Multiply(
+      m::Multiply(m::Convert(m::Parameter(0)), m::Broadcast()), m::Broadcast());
+  auto approximate_quotient = m::Multiply(
+      scaled_values, m::Broadcast(m::Divide(&reciprocal, m::Op(), m::Op())));
+  auto snapped = m::Multiply(
+      m::RoundNearestEven(m::Multiply(approximate_quotient, m::Broadcast())),
+      m::Broadcast());
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Select(
+                  m::Compare(), m::Clamp(m::Op(), m::RoundNearestEven(snapped),
+                                         m::Op()),
+                  m::Broadcast())));
+  ASSERT_NE(reciprocal, nullptr);
+  EXPECT_THAT(reciprocal->shape().dimensions(), ::testing::ElementsAre(8192));
+}
+
+TEST_F(GpuAlgebraicSimplifierTest,
+       F16RoundTripAndReciprocalUseSeparateCutoffs) {
+  constexpr absl::string_view hlo = R"(
+HloModule f16_dequantization
+ENTRY main {
+  values = f16[ROWS,COLS]{1,0} parameter(0)
+  scale = f16[ROWS]{0} parameter(1)
+  row_scale = f16[ROWS,COLS]{1,0} broadcast(scale), dimensions={0}
+  quotient = f16[ROWS,COLS]{1,0} divide(values, row_scale)
+  rounded = f16[ROWS,COLS]{1,0} round-nearest-even(quotient)
+  lo = f16[] constant(-127)
+  hi = f16[] constant(127)
+  min = f16[ROWS,COLS]{1,0} broadcast(lo), dimensions={}
+  max = f16[ROWS,COLS]{1,0} broadcast(hi), dimensions={}
+  clamped = f16[ROWS,COLS]{1,0} clamp(min, rounded, max)
+  quantized = s8[ROWS,COLS]{1,0} convert(clamped)
+  restored = f16[ROWS,COLS]{1,0} convert(quantized)
+  ROOT result = f16[ROWS,COLS]{1,0} multiply(restored, row_scale)
+})";
+  enum class Expected { kOriginal, kFolded, kHoisted };
+  struct {
+    absl::string_view rows;
+    absl::string_view cols;
+    bool ftz;
+    Expected result;
+  } cases[] = {
+      {"8192", "8192", false, Expected::kHoisted},
+      {"4096", "8192", false, Expected::kFolded},
+      {"4096", "4096", false, Expected::kFolded},
+      {"4096", "2048", false, Expected::kOriginal},
+      {"2048", "2048", false, Expected::kOriginal},
+      {"8192", "8192", true, Expected::kOriginal},
+  };
+  AlgebraicSimplifierOptions options;
+  options.set_is_layout_sensitive(true);
+  const se::GpuComputeCapability gfx936(se::RocmComputeCapability{"gfx936"});
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.rows);
+    SCOPED_TRACE(test.cols);
+    SCOPED_TRACE(test.ftz);
+    auto parsed = ParseAndReturnVerifiedModule(
+        absl::StrReplaceAll(hlo, {{"ROWS", test.rows}, {"COLS", test.cols}}));
+    ASSERT_THAT(parsed.status(), absl_testing::IsOk());
+    auto module = std::move(parsed).value();
+    module->mutable_config().mutable_debug_options().set_xla_gpu_ftz(test.ftz);
+    ASSERT_THAT(
+        GpuAlgebraicSimplifier(options, gfx936).Run(module.get()).status(),
+        absl_testing::IsOk());
+    EXPECT_THAT(verifier().Run(module.get()).status(), absl_testing::IsOk());
+    HloInstruction* root = module->entry_computation()->root_instruction();
+    if (test.result == Expected::kOriginal) {
+      EXPECT_THAT(root, GmockMatch(m::Multiply(m::Convert(m::Convert()),
+                                               m::Broadcast())));
+      continue;
+    }
+    if (test.result == Expected::kFolded) {
+      EXPECT_THAT(
+          root,
+          GmockMatch(m::Multiply(
+              m::Select(
+                  m::Compare(m::Abs(), m::Broadcast()),
+                  m::Clamp(m::Op(), m::RoundNearestEven(m::Divide()), m::Op()),
+                  m::Broadcast()),
+              m::Broadcast(m::Parameter(1)))));
+      continue;
+    }
+    HloInstruction* reciprocal = nullptr;
+    auto quotient = m::Convert(m::Multiply(
+        m::Convert(m::Parameter(0)),
+        m::Broadcast(m::Divide(&reciprocal, m::Broadcast(),
+                               m::Convert(m::Parameter(1))))));
+    auto quantized = m::Clamp(m::Op(), m::RoundNearestEven(quotient), m::Op());
+    EXPECT_THAT(root, GmockMatch(m::Multiply(
+                          m::Select(m::Compare(m::Abs(), m::Broadcast()),
+                                    quantized, m::Broadcast()),
+                          m::Broadcast(m::Parameter(1)))));
+    ASSERT_NE(reciprocal, nullptr);
+    EXPECT_EQ(reciprocal->shape().element_type(), F32);
+    EXPECT_THAT(reciprocal->shape().dimensions(), ::testing::ElementsAre(8192));
+  }
+}
 
 TEST_F(GpuAlgebraicSimplifierTest, SinkBroadcastOperandsOfChainedAdds) {
   const std::string& hlo_string = R"(

@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -108,6 +112,52 @@ bool UseConcatenateFusion(absl::Span<const HloInstructionAdaptor> roots,
   // The loop emitter is faster when warp divergence and occupancy are both low.
   // TODO(csigg): exclude this case.
   return true;
+}
+
+std::optional<HloInstructionAdaptor> FindBf16ScaledReduction(
+    HloInstructionAdaptor root) {
+  if (root.opcode() != HloOpcode::kConvert ||
+      root.shape().element_type() != BF16) {
+    return std::nullopt;
+  }
+
+  HloInstructionAdaptor multiply = root.GetOperand(0);
+  if (multiply.opcode() != HloOpcode::kMultiply ||
+      !root.parent().ContainsInstruction(multiply)) {
+    return std::nullopt;
+  }
+
+  for (int data_operand = 0; data_operand < 2; ++data_operand) {
+    HloInstructionAdaptor broadcast = multiply.GetOperand(1 - data_operand);
+    if (broadcast.opcode() != HloOpcode::kBroadcast ||
+        !root.parent().ContainsInstruction(broadcast)) {
+      continue;
+    }
+    HloInstructionAdaptor factor = broadcast.GetOperand(0);
+    if (factor.opcode() == HloOpcode::kConvert &&
+        root.parent().ContainsInstruction(factor)) {
+      factor = factor.GetOperand(0);
+    }
+    if (factor.opcode() != HloOpcode::kConstant ||
+        !ShapeUtil::IsScalar(factor.shape()) ||
+        !root.parent().ContainsInstruction(factor)) {
+      continue;
+    }
+
+    // The reduction epilogue can apply scalar factors without changing the indexing of the reduction operand or its output.
+    HloInstructionAdaptor data = multiply.GetOperand(data_operand);
+    while (root.parent().ContainsInstruction(data)) {
+      if (data.opcode() == HloOpcode::kReduce) {
+        return data;
+      }
+      if (data.opcode() != HloOpcode::kConvert &&
+          data.opcode() != HloOpcode::kBitcast) {
+        break;
+      }
+      data = data.GetOperand(0);
+    }
+  }
+  return std::nullopt;
 }
 
 HloFusionAnalysis::EmitterFusionKind GetEmitterFusionKind(
@@ -262,8 +312,15 @@ HloFusionAnalysis HloFusionAnalysis::Create(
       heroes.push_back(collective_hero.value());
     }
   } else {
+    const stream_executor::RocmComputeCapability* rocm =
+        device_info->gpu_compute_capability().rocm_compute_capability();
     for (auto root : roots) {
-      heroes.push_back(FindNonTrivialHero(root));
+      HloInstructionAdaptor hero = FindNonTrivialHero(root);
+      if (hero == root && roots.size() == 1 && backend_config.kind().empty() &&
+          rocm != nullptr && rocm->gfx_version() == "gfx936") {
+        hero = FindBf16ScaledReduction(root).value_or(hero);
+      }
+      heroes.push_back(hero);
     }
   }
 

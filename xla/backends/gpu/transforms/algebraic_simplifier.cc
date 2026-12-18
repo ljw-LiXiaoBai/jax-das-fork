@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,12 +19,18 @@ limitations under the License.
 
 #include "xla/backends/gpu/transforms/algebraic_simplifier.h"
 
+#include <memory>
+#include <utility>
+
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/transforms/gfx936_algebraic_simplifier_helpers.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
 #include "xla/service/gpu/matmul_utils.h"
@@ -70,12 +80,41 @@ GpuAlgebraicSimplifierVisitor::TryToSinkBroadcastOperandsOfChainedAdds(
 }
 
 absl::Status GpuAlgebraicSimplifierVisitor::HandleAdd(HloInstruction* add) {
-  ABSL_ASSIGN_OR_RETURN(bool replaced, TryToSinkBroadcastOperandsOfChainedAdds(add));
+  ABSL_ASSIGN_OR_RETURN(bool replaced,
+                        TryToSinkBroadcastOperandsOfChainedAdds(add));
   if (replaced) {
     return absl::OkStatus();
   }
 
   return AlgebraicSimplifierVisitor::HandleAdd(add);
+}
+
+absl::Status GpuAlgebraicSimplifierVisitor::HandleGetTupleElement(
+    HloInstruction* result) {
+  if (options_.is_layout_sensitive()) {
+    if (auto fusion = gfx936::TryCreateDirectDepthwiseFusion(
+            result, compute_capability_)) {
+      return ReplaceWithNewInstruction(result, std::move(fusion));
+    }
+  }
+  return AlgebraicSimplifierVisitor::HandleGetTupleElement(result);
+}
+
+absl::Status GpuAlgebraicSimplifierVisitor::HandleConvert(
+    HloInstruction* convert) {
+  if (options_.is_layout_sensitive()) {
+    ABSL_ASSIGN_OR_RETURN(
+        bool changed,
+        gfx936::TryFoldBoundedS8RoundTrip(
+            convert, compute_capability_,
+            [this](HloInstruction* old, std::unique_ptr<HloInstruction> next) {
+              return ReplaceWithNewInstruction(old, std::move(next));
+            }));
+    if (changed) {
+      return absl::OkStatus();
+    }
+  }
+  return AlgebraicSimplifierVisitor::HandleConvert(convert);
 }
 
 bool GpuAlgebraicSimplifierVisitor::SupportedDotPrecisionConfig(
