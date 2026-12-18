@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,6 +26,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
 #include "mlir/IR/MLIRContext.h"
@@ -108,7 +113,7 @@ ENTRY main {
   broadcast = f32[127,125]{1,0} broadcast(reduce), dimensions={0}
   ROOT subtract = f32[127,125]{1,0} subtract(param_0, broadcast)
 })";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
 
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
   EXPECT_TRUE(verifier().Run(module.get()).status().ok());
@@ -141,7 +146,7 @@ ENTRY main {
   broadcast = f16[127,125]{1,0} broadcast(reduce), dimensions={0}
   ROOT subtract = f16[127,125]{1,0} subtract(param_0, broadcast)
 })";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
 
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
   EXPECT_TRUE(verifier().Run(module.get()).status().ok());
@@ -167,7 +172,7 @@ ENTRY main {
   ROOT subtract = f32[127,125]{1,0} subtract(param_0, broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
   EXPECT_TRUE(verifier().Run(module.get()).status().ok());
   EXPECT_THAT(
@@ -193,7 +198,7 @@ ENTRY main {
   ROOT complex = c64[127,125]{1,0} complex(param_0, broadcast)
 })";
 
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   const HloInstruction* complex =
       module->entry_computation()->root_instruction();
   EXPECT_FALSE(IsTritonSupportedInstruction(
@@ -219,7 +224,7 @@ ENTRY main {
   ROOT complex = c64[127,125]{1,0} complex(subtract, subtract)
 })";
 
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   const HloInstruction* complex =
       module->entry_computation()->root_instruction();
   EXPECT_FALSE(IsTritonSupportedInstruction(
@@ -249,7 +254,7 @@ ENTRY main {
   ROOT subtract = f32[127,125]{1,0} subtract(param_0, broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
 }
 
@@ -270,7 +275,7 @@ ENTRY main {
   ROOT subtract = f32[127,125]{1,0} subtract(param_0, broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
 }
 
@@ -291,7 +296,7 @@ ENTRY main {
   ROOT subtract = f32[125,125]{1,0} subtract(param_0, broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
 }
 
@@ -313,7 +318,7 @@ ENTRY main {
   ROOT multiply = f32[127,125]{1,0} multiply(broadcast, subtract)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
 }
 
@@ -332,7 +337,7 @@ ENTRY main {
   ROOT subtract = f32[8,16,16]{2,1,0} subtract(param_0, broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
 }
 
@@ -351,7 +356,7 @@ ENTRY main {
   ROOT subtract = f32[8,16,16]{2,1,0} subtract(param_0, broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
 }
 
@@ -372,7 +377,7 @@ ENTRY main {
   ROOT subtract = f32[127,125]{1,0} subtract(param_0, broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
   EXPECT_TRUE(verifier().Run(module.get()).status().ok());
   EXPECT_THAT(
@@ -398,7 +403,7 @@ ENTRY main {
   broadcast = f32[1,3,125,125]{3,2,1,0} broadcast(f32[3,125]{1,0} reduce), dimensions={1,2}
   ROOT subtract = f32[1,3,125,125]{3,2,1,0} subtract(f32[1,3,125,125]{3,2,1,0} param_0, f32[1,3,125,125]{3,2,1,0} broadcast)
 })";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
 
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
   EXPECT_TRUE(verifier().Run(module.get()).status().ok());
@@ -427,7 +432,7 @@ ENTRY main {
   ROOT subtract = f32[127,125]{1,0} subtract(param_0, broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
 }
 
@@ -451,7 +456,7 @@ ENTRY main {
   ROOT subtract = f32[127,125]{1,0} subtract(param_0, broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
 }
 
@@ -475,8 +480,8 @@ ENTRY main {
   ROOT subtract = f32[3,127,125]{2,1,0} subtract(param_0, bitcasted_broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
-  ASSERT_OK_AND_ASSIGN(bool fused, fusion_rewriter_.Run(module.get()));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(bool fused, fusion_rewriter_.Run(module.get()));
   EXPECT_TRUE(fused);
   EXPECT_TRUE(verifier().Run(module.get()).status().ok());
   EXPECT_THAT(
@@ -505,7 +510,7 @@ ENTRY main {
   ROOT subtract = f32[1,127,125]{2,1,0} subtract(param_0, bitcasted_broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
 }
 
@@ -530,7 +535,7 @@ ENTRY main {
   ROOT subtract = f32[127,125]{1,0} subtract(bitcast_1, broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
 }
 
@@ -554,7 +559,7 @@ ENTRY main {
   ROOT subtract = f32[127,125]{1,0} subtract(bitcast_1, broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
   EXPECT_TRUE(verifier().Run(module.get()).status().ok());
   EXPECT_THAT(
@@ -580,7 +585,7 @@ ENTRY main {
   ROOT subtract = f32[127,125]{1,0} subtract(param_0_f32, broadcast)
 })";
 
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
 
   EXPECT_THAT(
       SoftmaxRewriterTriton(
@@ -613,7 +618,7 @@ ENTRY main {
   ROOT subtract = f32[127,125]{1,0} subtract(param_0_f32, broadcast)
 })";
 
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
 
   EXPECT_TRUE(SoftmaxRewriterTriton(TestGpuDeviceInfo::AMDMI210DeviceInfo(),
                                     HloCostAnalysis::DefaultShapeSize,
@@ -643,7 +648,7 @@ ENTRY main {
   ROOT subtract = f32[127,125]{1,0} subtract(param_0, broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
   EXPECT_TRUE(verifier().Run(module.get()).status().ok());
   EXPECT_THAT(
@@ -677,7 +682,7 @@ ENTRY main {
 }
 )";
 
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
 }
 
@@ -703,7 +708,7 @@ ENTRY main {
   ROOT subtract = f32[127,125]{1,0} subtract(param_0, broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   SoftmaxRewriterTriton fusion_rewriter(
       device_info_, HloCostAnalysis::DefaultShapeSize, &alias_info_,
       &mlir_context_, /*only_fuse_if_profitable=*/false,
@@ -735,7 +740,7 @@ ENTRY main.30 {
   ROOT multiply = f32[10,10,10,128]{3,2,1,0} multiply(param_0, broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
   EXPECT_TRUE(verifier().Run(module.get()).status().ok());
   EXPECT_THAT(
@@ -765,7 +770,7 @@ ENTRY main {
   ROOT subtract = f32[127,125]{1,0} subtract(param_0, broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
   EXPECT_TRUE(verifier().Run(module.get()).status().ok());
   EXPECT_THAT(
@@ -795,7 +800,7 @@ ENTRY main {
   broadcast = f32[127,125]{1,0} broadcast(reduce), dimensions={0}
   ROOT subtract = f32[127,125]{1,0} subtract(param_0, broadcast)
 })";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
   EXPECT_TRUE(verifier().Run(module.get()).status().ok());
   VLOG(2) << module->ToString();
@@ -830,7 +835,7 @@ ENTRY main {
   broadcast = f32[127,125]{1,0} broadcast(reduce), dimensions={0}
   ROOT subtract = f32[127,125]{1,0} subtract(param_0, broadcast)
 })";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
 }
 
@@ -852,7 +857,7 @@ ENTRY main {
 }
 )";
 
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   SoftmaxRewriterTriton softmax_rewriter_triton(
       device_info_, HloCostAnalysis::DefaultShapeSize, &alias_info_,
       &mlir_context_, /*only_fuse_if_profitable=*/false,
@@ -903,7 +908,7 @@ ENTRY main {
   add0 = f32[32,16]{1,0} add(b1, p1)
   ROOT add1 = f32[32,16]{1,0} add(add0, b0)
 })";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
 }
 
@@ -930,7 +935,7 @@ ENTRY main {
   add0 = f32[32,16]{1,0} add(b1, p1)
   ROOT add1 = f32[32,16]{1,0} add(add0, b0)
 })";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
 }
 
@@ -957,7 +962,7 @@ ENTRY main {
   add0 = f32[64,32,16]{2,1,0} add(b1, p1)
   ROOT add1 = f32[64,32,16]{2,1,0} add(add0, b0)
 })";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
 }
 
@@ -984,7 +989,7 @@ ENTRY main {
   add_0 = f32[64,32,16]{2,1,0} add(broadcast_1, parameter_1)
   ROOT add1 = f32[64,32,16]{2,1,0} add(add_0, broadcast_0)
 })";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
 }
 
@@ -1011,7 +1016,7 @@ ENTRY main {
   add_0 = f32[64,32,16]{2,1,0} add(broadcast_1, parameter_1)
   ROOT add1 = f32[64,32,16]{2,1,0} add(add_0, broadcast_0)
 })";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
 }
 
@@ -1037,7 +1042,7 @@ ENTRY main {
   add_0 = f32[64,32,16]{2,1,0} add(broadcast_1, parameter_1)
   ROOT add1 = f32[64,32,16]{2,1,0} add(add_0, broadcast_0)
 })";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
 }
 
@@ -1064,7 +1069,7 @@ ENTRY main {
   add0 = f32[128,64,32,16]{3,2,1,0} add(b1, p1)
   ROOT add1 = f32[128,64,32,16]{3,2,1,0} add(add0, b0)
 })";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
 }
 
@@ -1086,7 +1091,7 @@ ENTRY main {
   ROOT subtract = f32[8,2097152] subtract(param_0, broadcast)
 }
 )";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
 }
 
@@ -1118,7 +1123,7 @@ ENTRY main {
         /*only_fuse_if_profitable=*/false,
 GetParam()};
 
-    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
     EXPECT_THAT(fusion_rewriter_without_cost_model.Run(module.get()),
                 IsOkAndHolds(false));
   }
@@ -1134,7 +1139,7 @@ GetParam()};
         /*only_fuse_if_profitable=*/true,
 GetParam()};
 
-    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
     EXPECT_THAT(fusion_rewriter_with_cost_model.Run(module.get()),
                 IsOkAndHolds(false));
   }
@@ -1158,12 +1163,116 @@ ENTRY main {
   broadcast = f32[127,125]{1,0} broadcast(add), dimensions={0}
   ROOT subtract = f32[127,125]{1,0} subtract(param_0, broadcast)
 })";
-  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
   EXPECT_TRUE(verifier().Run(module.get()).status().ok());
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               GmockMatch(m::Fusion(m::Parameter(), m::Parameter())
                              .WithPredicate(HasBlockLevelFusionConfig)));
+}
+
+class NormRewriterTritonTest : public HloHardwareIndependentTestBase {
+ protected:
+  NormRewriterTritonTest() { RegisterSymbolicExprStorage(&mlir_context_); }
+  se::DeviceDescription device_info_{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
+  mlir::MLIRContext mlir_context_;
+  GpuAliasInfo alias_info_{device_info_};
+  SoftmaxRewriterTriton norm_rewriter_{
+      device_info_,
+      HloCostAnalysis::DefaultShapeSize,
+      &alias_info_,
+      &mlir_context_,
+      /*only_fuse_if_profitable=*/false,
+      /*use_experimental_tiling=*/false,
+      /*enable_norm_rewriter=*/true,
+      /*enable_softmax_rewriter=*/false};
+};
+
+TEST_F(NormRewriterTritonTest, FusesLayerNormDiamond) {
+  const std::string hlo_string = R"(
+HloModule layer_norm
+add_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT add = f32[] add(arg_0, arg_1)
+}
+ENTRY main {
+  x = bf16[8,512]{1,0} parameter(0)
+  gamma = bf16[512]{0} parameter(1)
+  beta = bf16[512]{0} parameter(2)
+  xf = f32[8,512]{1,0} convert(x)
+  zero = f32[] constant(0)
+  r0 = f32[] constant(0.001953125)
+  r0b = f32[8]{0} broadcast(r0), dimensions={}
+  mean_sum = f32[8]{0} reduce(xf, zero), dimensions={1}, to_apply=add_computation
+  mean = f32[8]{0} multiply(mean_sum, r0b)
+  mean_bf = bf16[8]{0} convert(mean)
+  mean_bc_bf = bf16[8,512]{1,0} broadcast(mean_bf), dimensions={0}
+  centred_bf = bf16[8,512]{1,0} subtract(x, mean_bc_bf)
+  centred = f32[8,512]{1,0} convert(centred_bf)
+  mean_bc = f32[8,512]{1,0} broadcast(mean), dimensions={0}
+  dev = f32[8,512]{1,0} subtract(xf, mean_bc)
+  sq = f32[8,512]{1,0} multiply(dev, dev)
+  var_sum = f32[8]{0} reduce(sq, zero), dimensions={1}, to_apply=add_computation
+  var = f32[8]{0} multiply(var_sum, r0b)
+  eps = f32[] constant(1e-5)
+  eps_b = f32[8]{0} broadcast(eps), dimensions={}
+  var_eps = f32[8]{0} add(var, eps_b)
+  rstd = f32[8]{0} rsqrt(var_eps)
+  rstd_bf = bf16[8]{0} convert(rstd)
+  rstd_bc_bf = bf16[8,512]{1,0} broadcast(rstd_bf), dimensions={0}
+  rstd_bc = f32[8,512]{1,0} convert(rstd_bc_bf)
+  normed = f32[8,512]{1,0} multiply(centred, rstd_bc)
+  gamma_f = f32[512]{0} convert(gamma)
+  gamma_bc = f32[8,512]{1,0} broadcast(gamma_f), dimensions={1}
+  scaled = f32[8,512]{1,0} multiply(normed, gamma_bc)
+  beta_f = f32[512]{0} convert(beta)
+  beta_bc = f32[8,512]{1,0} broadcast(beta_f), dimensions={1}
+  shifted = f32[8,512]{1,0} add(scaled, beta_bc)
+  ROOT out = bf16[8,512]{1,0} convert(shifted)
+})";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(norm_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_TRUE(verifier().Run(module.get()).status().ok());
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Convert(
+          m::Fusion(m::Parameter(), m::Parameter(), m::Parameter())
+              .WithPredicate(HasBlockLevelFusionConfig))));
+}
+
+TEST_F(NormRewriterTritonTest, DoesNotFuseRmsNorm) {
+  const std::string hlo_string = R"(
+HloModule rms_norm
+add_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT add = f32[] add(arg_0, arg_1)
+}
+ENTRY main {
+  x = bf16[8,512]{1,0} parameter(0)
+  gamma = bf16[512]{0} parameter(1)
+  xf = f32[8,512]{1,0} convert(x)
+  zero = f32[] constant(0)
+  r0 = f32[] constant(0.001953125)
+  r0b = f32[8]{0} broadcast(r0), dimensions={}
+  sq = f32[8,512]{1,0} multiply(xf, xf)
+  var_sum = f32[8]{0} reduce(sq, zero), dimensions={1}, to_apply=add_computation
+  var = f32[8]{0} multiply(var_sum, r0b)
+  eps = f32[] constant(1e-6)
+  eps_b = f32[8]{0} broadcast(eps), dimensions={}
+  var_eps = f32[8]{0} add(var, eps_b)
+  rstd = f32[8]{0} rsqrt(var_eps)
+  rstd_bc = f32[8,512]{1,0} broadcast(rstd), dimensions={0}
+  normed = f32[8,512]{1,0} multiply(xf, rstd_bc)
+  gamma_f = f32[512]{0} convert(gamma)
+  gamma_bc = f32[8,512]{1,0} broadcast(gamma_f), dimensions={1}
+  scaled = f32[8,512]{1,0} multiply(normed, gamma_bc)
+  ROOT out = bf16[8,512]{1,0} convert(scaled)
+})";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(norm_rewriter_.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_TRUE(verifier().Run(module.get()).status().ok());
 }
 
 INSTANTIATE_TEST_SUITE_P(SoftmaxRewriterTritonTestSuite,

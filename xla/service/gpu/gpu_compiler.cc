@@ -2224,6 +2224,18 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
   // f32).
   add_float_normalization(pipeline);
 
+  // Run the LayerNorm rewriter after float normalization so the epilogue evaluates in FP32 and rounds once.
+  if (IsTritonEnabled(gpu_version) &&
+      debug_options.xla_gpu_experimental_enable_norm_rewriter_triton()) {
+    pipeline.AddPass<SoftmaxRewriterTriton>(
+        gpu_target_config.device_description, ShapeSizeBytesFunction(),
+        alias_info, mlir_context,
+        /*only_fuse_if_profitable=*/true,
+        debug_options.xla_gpu_experimental_enable_tiling_propagation(),
+        /*enable_norm_rewriter=*/true,
+        /*enable_softmax_rewriter=*/false);
+  }
+
   // RaggedDotFusionRewriter converts ragged dots into cuDNN fusions, which is
   // only supported on NVIDIA/CUDA devices. On AMD ROCm, ragged dots are handled
   // by hipBLASLt GroupedMatMul via GemmRewriter instead.

@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2017 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -1790,6 +1794,9 @@ message DebugOptions {
 
   // If true, enable experimental tiling propagation.
   optional bool xla_gpu_experimental_enable_tiling_propagation = 456;
+
+  // Rewrite a LayerNorm diamond into one Triton fusion that reads the input row once and stays register-resident.
+  optional bool xla_gpu_experimental_enable_norm_rewriter_triton = 547;
 
   // Enables and controls expetimental cost model-driven tiling choices for GEMM
   // fusions.

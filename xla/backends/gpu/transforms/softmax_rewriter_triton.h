@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -55,12 +59,16 @@ class SoftmaxRewriterTriton : public HloModulePass {
                                  const GpuAliasInfo* alias_info,
                                  mlir::MLIRContext* mlir_context,
                                  bool only_fuse_if_profitable,
-                                 bool use_experimental_tiling)
+                                 bool use_experimental_tiling,
+                                 bool enable_norm_rewriter = false,
+                                 bool enable_softmax_rewriter = true)
       : device_info_(device_info),
         shape_size_(shape_size),
         alias_info_(alias_info),
         use_cost_model_to_evaluate_fusions_(only_fuse_if_profitable),
         use_experimental_tiling_(use_experimental_tiling),
+        enable_norm_rewriter_(enable_norm_rewriter),
+        enable_softmax_rewriter_(enable_softmax_rewriter),
         mlir_context_(mlir_context) {}
 
   absl::string_view name() const override { return "triton-softmax-rewriter"; }
@@ -102,6 +110,10 @@ class SoftmaxRewriterTriton : public HloModulePass {
   DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamond(
       HloInstruction* instr) const;
 
+  // Matches a LayerNorm/RMSNorm diamond and returns its producer.
+  DiamondMatchingDecision MatchesTritonCompatibleNormDiamond(
+      HloInstruction* instr) const;
+
  protected:
   absl::StatusOr<bool> RunImpl(
       HloModule* module,
@@ -113,6 +125,8 @@ class SoftmaxRewriterTriton : public HloModulePass {
   const GpuAliasInfo* alias_info_;
   bool use_cost_model_to_evaluate_fusions_;
   bool use_experimental_tiling_;
+  bool enable_norm_rewriter_;
+  bool enable_softmax_rewriter_;
   mlir::MLIRContext* mlir_context_;
 };
 

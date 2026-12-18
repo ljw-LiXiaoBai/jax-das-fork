@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -50,6 +54,7 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/layout_util.h"
+#include "xla/primitive_util.h"
 #include "xla/service/decision.h"
 #include "xla/service/gpu/alias_info.h"
 #include "xla/service/gpu/backend_configs.pb.h"
@@ -193,6 +198,44 @@ bool IsTriviallyConnectedProducerOf(
   return false;
 }
 
+// Removes the round trips through the low precision type that `FloatNormalization` necessarily leaves behind inside a normalization epilogue, i.e.
+void CollapseRedundantLowPrecisionRoundTrips(HloComputation* computation) {
+  for (HloInstruction* wide : computation->MakeInstructionPostOrder()) {
+    if (wide->opcode() != HloOpcode::kConvert) continue;
+    const PrimitiveType wide_type = wide->shape().element_type();
+    if (!primitive_util::IsFloatingPointType(wide_type)) continue;
+
+    // Step through the optional broadcast that spreads a per-row value over the row before it is used at full precision again.
+    HloInstruction* carrier = wide->mutable_operand(0);
+    bool crosses_broadcast = false;
+    if (carrier->opcode() == HloOpcode::kBroadcast) {
+      crosses_broadcast = true;
+      carrier = carrier->mutable_operand(0);
+    }
+
+    // Collapse a widening round-trip only when the low-precision value is consumed solely by that widening.
+    if (carrier->opcode() != HloOpcode::kConvert) continue;
+    const PrimitiveType narrow_type = carrier->shape().element_type();
+    if (!primitive_util::IsFloatingPointType(narrow_type)) continue;
+    if (primitive_util::BitWidth(narrow_type) >=
+        primitive_util::BitWidth(wide_type)) {
+      continue;
+    }
+    HloInstruction* source = carrier->mutable_operand(0);
+    if (source->shape().element_type() != wide_type) continue;
+    if (carrier->user_count() != 1 || carrier->users()[0] != wide->operand(0)) {
+      continue;
+    }
+
+    HloInstruction* replacement = source;
+    if (crosses_broadcast) {
+      replacement = computation->AddInstruction(HloInstruction::CreateBroadcast(
+          wide->shape(), source, wide->operand(0)->dimensions()));
+    }
+    ABSL_CHECK_OK(computation->ReplaceInstruction(wide, replacement));
+  }
+}
+
 // Creates a fusion corresponding to the input diamond. The resulting
 // fusion instruction is added to the module, but is not yet inserted into the
 // graph as a replacement of the original instructions.
@@ -244,6 +287,14 @@ absl::StatusOr<HloFusionInstruction*> MakeFusionForDiamond(
   HloComputation* computation =
       root->GetModule()->AddComputationAndUnifyNamesAndIds(builder.Build(),
                                                            /*is_entry=*/false);
+
+  // Mirror `SimplifyFPConversions` inside the fusion, which cannot see it.
+  if (root->GetModule()
+          ->config()
+          .debug_options()
+          .xla_allow_excess_precision()) {
+    CollapseRedundantLowPrecisionRoundTrips(computation);
+  }
 
   HloInstruction* normalization_fusion =
       root->parent()->AddInstruction(HloInstruction::CreateFusion(
@@ -521,6 +572,181 @@ FusionDecision ShouldFuseReduction(const HloInstruction& reduce,
   return FusionDecision::Allow();
 }
 
+// Finds the first kRsqrt reachable from `start` without crossing a reduction, in breadth-first order so the closest one wins.
+HloInstruction* FindRsqrtInClosure(HloInstruction* start,
+                                   const se::GpuComputeCapability& cc) {
+  std::vector<HloInstruction*> frontier{start};
+  absl::flat_hash_set<HloInstruction*> seen;
+  int budget = 256;
+  while (!frontier.empty() && budget-- > 0) {
+    HloInstruction* cur = frontier.front();
+    frontier.erase(frontier.begin());
+    if (!seen.insert(cur).second) continue;
+    if (cur->opcode() == HloOpcode::kRsqrt) return cur;
+    if (cur->opcode() == HloOpcode::kReduce ||
+        cur->opcode() == HloOpcode::kParameter ||
+        cur->opcode() == HloOpcode::kConstant) {
+      continue;
+    }
+    if (!IsTritonSupportedInstruction(*cur, cc)) continue;
+    for (HloInstruction* operand : cur->mutable_operands()) {
+      frontier.push_back(operand);
+    }
+  }
+  return nullptr;
+}
+
+// Walks down operand 0 through operations that a Triton fusion may absorb without changing the fusion's memory traffic, and returns the first instruction with `opcode`, or nullptr.
+HloInstruction* FollowFirstOperand(HloInstruction* start, HloOpcode opcode,
+                                   const se::GpuComputeCapability& cc,
+                                   int max_depth = 8) {
+  HloInstruction* cur = start;
+  for (int i = 0; i < max_depth && cur != nullptr; ++i) {
+    if (cur->opcode() == opcode) {
+      return cur;
+    }
+    if (cur->opcode() == HloOpcode::kReduce ||
+        cur->opcode() == HloOpcode::kParameter ||
+        cur->opcode() == HloOpcode::kConstant) {
+      return nullptr;
+    }
+    if (!IsTritonSupportedInstruction(*cur, cc)) {
+      return nullptr;
+    }
+    cur = cur->operand_count() > 0 ? cur->mutable_operand(0) : nullptr;
+  }
+  return nullptr;
+}
+
+// Follows `kConvert`/`kBitcast` chains down to the instruction that actually reads the buffer.
+HloInstruction* StripConvertWrappers(HloInstruction* start, int max_depth = 8) {
+  HloInstruction* cur = start;
+  for (int i = 0; i < max_depth && cur != nullptr; ++i) {
+    if ((cur->opcode() != HloOpcode::kConvert &&
+         cur->opcode() != HloOpcode::kBitcast) ||
+        cur->operand_count() != 1) {
+      return cur;
+    }
+    cur = cur->mutable_operand(0);
+  }
+  return cur;
+}
+
+// True if instr has the same row structure as the norm root, ignoring element type.
+bool HasSameRowShape(const HloInstruction& instr, const HloInstruction& root) {
+  return instr.shape().dimensions() == root.shape().dimensions();
+}
+
+// True if `needle` is reachable from `start` without crossing a reduction.
+bool ReachesWithoutReduce(HloInstruction* start, HloInstruction* needle,
+                          const se::GpuComputeCapability& cc) {
+  absl::flat_hash_set<HloInstruction*> seen;
+  std::vector<HloInstruction*> stack{start};
+  while (!stack.empty()) {
+    HloInstruction* cur = stack.back();
+    stack.pop_back();
+    if (!seen.insert(cur).second) continue;
+    if (cur == needle) return true;
+    if (cur->opcode() == HloOpcode::kReduce ||
+        cur->opcode() == HloOpcode::kParameter ||
+        cur->opcode() == HloOpcode::kConstant) {
+      continue;
+    }
+    for (HloInstruction* operand : cur->mutable_operands()) {
+      stack.push_back(operand);
+    }
+  }
+  return false;
+}
+
+// Matches the LayerNorm diamond (full-row centering subtraction); returns producer or rejection reason.
+DiamondMatchingDecision MatchesTritonCompatibleNormDiamondImpl(
+    HloInstruction* root, const se::GpuComputeCapability& cc) {
+  if (!root->IsElementwiseBinary() || !HasDefaultLayout(root->shape())) {
+    return FusionDecision::Forbid("Norm root is not elementwise binary.");
+  }
+  if (root->shape().dimensions().empty() ||
+      root->shape().dimensions().back() < 2) {
+    return FusionDecision::Forbid("Norm root has no reducible last dimension.");
+  }
+  if (!IsTritonSupportedInstruction(*root, cc)) {
+    return FusionDecision::Forbid("Norm root is not supported by Triton.");
+  }
+  const int64_t last_dim = root->shape().dimensions_size() - 1;
+
+  // The rsqrt of the variance.
+  HloInstruction* rsqrt = FindRsqrtInClosure(root, cc);
+  if (rsqrt == nullptr) {
+    return FusionDecision::Forbid("No rsqrt reachable from the root.");
+  }
+
+  HloInstruction* var_reduce =
+      FollowFirstOperand(rsqrt->mutable_operand(0), HloOpcode::kReduce, cc);
+  if (var_reduce == nullptr || var_reduce->dimensions().size() != 1 ||
+      var_reduce->dimensions(0) != last_dim) {
+    return FusionDecision::Forbid(
+        "rsqrt is not fed by a last-dimension reduction.");
+  }
+
+  // The centring subtraction: subtract(full_row_tensor, broadcast(mean)).
+  HloInstruction* cur = root;
+  HloInstruction* centring_sub = nullptr;
+  for (int i = 0; i < 16 && cur != nullptr; ++i) {
+    if (cur->opcode() == HloOpcode::kSubtract && cur->operand_count() == 2 &&
+        HasSameRowShape(*cur, *root) &&
+        cur->operand(0)->shape() == cur->shape() &&
+        cur->operand(1)->shape() == cur->shape()) {
+      centring_sub = cur;
+      break;
+    }
+    if (cur->opcode() == HloOpcode::kReduce ||
+        cur->opcode() == HloOpcode::kParameter ||
+        cur->opcode() == HloOpcode::kConstant) {
+      break;
+    }
+    if (!IsTritonSupportedInstruction(*cur, cc) || cur->operand_count() == 0) {
+      break;
+    }
+    cur = cur->mutable_operand(0);
+  }
+  if (centring_sub == nullptr) {
+    return FusionDecision::Forbid(
+        "No full-row centring subtraction: not a LayerNorm diamond.");
+  }
+
+  HloInstruction* producer =
+      StripConvertWrappers(centring_sub->mutable_operand(0));
+
+  HloInstruction* mean_reduce = FollowFirstOperand(
+      centring_sub->mutable_operand(1), HloOpcode::kReduce, cc);
+  if (mean_reduce == nullptr || mean_reduce->dimensions().size() != 1 ||
+      mean_reduce->dimensions(0) != last_dim) {
+    return FusionDecision::Forbid(
+        "The centring subtraction is not fed by a last-dimension mean.");
+  }
+
+  if (!ReachesWithoutReduce(mean_reduce->mutable_operand(0), producer, cc)) {
+    return FusionDecision::Forbid(
+        "The mean reduction does not derive from the producer.");
+  }
+  if (!ReachesWithoutReduce(var_reduce->mutable_operand(0), producer, cc)) {
+    return FusionDecision::Forbid(
+        "The variance reduction does not derive from the producer.");
+  }
+  if (!HasDefaultLayout(producer->shape())) {
+    return FusionDecision::Forbid("Norm producer has a non-default layout.");
+  }
+  if (producer->opcode() != HloOpcode::kParameter && !producer->IsElementwise()) {
+    return FusionDecision::Forbid(
+        "Norm producer is neither a parameter nor elementwise.");
+  }
+
+  VLOG(2) << "Matched norm diamond:";
+  VLOG(2) << "  root: " << root->ToString();
+  VLOG(2) << "  producer: " << producer->ToString();
+  return producer;
+}
+
 DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamondImpl(
     HloInstruction* instr, const se::GpuComputeCapability& cc) {
   if (!instr->IsElementwiseBinary()) {
@@ -622,6 +848,12 @@ SoftmaxRewriterTriton::MatchesTritonCompatibleClosedReductionDiamond(
       instr, device_info_.gpu_compute_capability());
 }
 
+DiamondMatchingDecision SoftmaxRewriterTriton::MatchesTritonCompatibleNormDiamond(
+    HloInstruction* instr) const {
+  return MatchesTritonCompatibleNormDiamondImpl(
+      instr, device_info_.gpu_compute_capability());
+}
+
 absl::StatusOr<std::vector<DiamondDescriptor>>
 SoftmaxRewriterTriton::FindAllFusibleNormalizationDiamonds(
     HloModule& module,
@@ -635,8 +867,13 @@ SoftmaxRewriterTriton::FindAllFusibleNormalizationDiamonds(
       continue;
     }
     for (HloInstruction* instr : comp->MakeInstructionPostOrder()) {
-      auto producer =
-          MatchesTritonCompatibleClosedReductionDiamondImpl(instr, cc);
+      DiamondMatchingDecision producer = FusionDecision::Forbid(
+          "Norm and softmax rewriting are both disabled.");
+      if (enable_norm_rewriter_) {
+        producer = MatchesTritonCompatibleNormDiamondImpl(instr, cc);
+      } else if (enable_softmax_rewriter_) {
+        producer = MatchesTritonCompatibleClosedReductionDiamondImpl(instr, cc);
+      }
       if (std::holds_alternative<HloInstruction*>(producer)) {
         DiamondDescriptor diamond{
             /*root=*/instr, /*producer=*/std::get<HloInstruction*>(producer)};
@@ -660,6 +897,45 @@ SoftmaxRewriterTriton::FindAllFusibleNormalizationDiamonds(
                 << ". Reason: " << std::get<FusionDecision>(producer).Explain();
       }
     }
+  }
+
+  // Only the outermost LayerNorm epilogue instruction may be fused to avoid absorbing inner candidates.
+  if (enable_norm_rewriter_) {
+    absl::flat_hash_set<const HloInstruction*> matched_roots;
+    for (const DiamondDescriptor& diamond : matched_diamonds) {
+      matched_roots.insert(diamond.root);
+    }
+    std::vector<DiamondDescriptor> outermost;
+    outermost.reserve(matched_diamonds.size());
+    for (const DiamondDescriptor& diamond : matched_diamonds) {
+      // Breadth-first walk up through same-shaped elementwise users, bounded so that a long epilogue chain cannot turn this into a whole-module scan.
+      bool absorbed_by_outer_diamond = false;
+      std::vector<HloInstruction*> frontier(diamond.root->users());
+      absl::flat_hash_set<HloInstruction*> seen(frontier.begin(),
+                                                frontier.end());
+      int budget = 64;
+      while (!frontier.empty() && budget-- > 0 && !absorbed_by_outer_diamond) {
+        HloInstruction* user = frontier.back();
+        frontier.pop_back();
+        if (matched_roots.contains(user)) {
+          absorbed_by_outer_diamond = true;
+          break;
+        }
+        if (user->shape() != diamond.root->shape()) continue;
+        if (!user->IsElementwise()) continue;
+        for (HloInstruction* next : user->users()) {
+          if (seen.insert(next).second) frontier.push_back(next);
+        }
+      }
+      if (absorbed_by_outer_diamond) {
+        VLOG(2) << "Skipping inner norm diamond rooted at "
+                << diamond.root->name()
+                << ": an outer diamond absorbs it.";
+        continue;
+      }
+      outermost.push_back(diamond);
+    }
+    matched_diamonds = std::move(outermost);
   }
 
   return matched_diamonds;

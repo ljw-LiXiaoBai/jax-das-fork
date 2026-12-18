@@ -414,6 +414,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_experimental_gemm_fusion_v2(false);
   opts.set_xla_gpu_verify_triton_fusion_numerics(false);
   opts.set_xla_gpu_experimental_enable_tiling_propagation(false);
+  opts.set_xla_gpu_experimental_enable_norm_rewriter_triton(true);
   opts.set_xla_gpu_experimental_cost_model_gemm_tiling_default(false);
 
   // Moving reduce-scatter out of while loops can increase memory footprint, so
@@ -3786,6 +3787,15 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
           &DebugOptions::set_xla_gpu_experimental_enable_tiling_propagation),
       debug_options->xla_gpu_experimental_enable_tiling_propagation(),
       "If true, enable experimental tiling propagation."));
+
+  flag_list->push_back(tsl::Flag(
+      "xla_gpu_experimental_enable_norm_rewriter_triton",
+      bool_setter_for(
+          &DebugOptions::set_xla_gpu_experimental_enable_norm_rewriter_triton),
+      debug_options->xla_gpu_experimental_enable_norm_rewriter_triton(),
+      "If true, rewrite a LayerNorm diamond into a single Triton fusion so "
+      "the input row is read once and stays resident in registers across both "
+      "the mean and the variance pass."));
 
   auto setter_for_xla_gpu_detect_nan =
       [debug_options, detection_mode](const std::string& value) {
