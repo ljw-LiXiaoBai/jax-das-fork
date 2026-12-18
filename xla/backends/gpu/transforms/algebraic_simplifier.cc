@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -43,6 +44,7 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/primitive_util.h"
+#include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/gpu/matmul_utils.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape_util.h"
@@ -55,6 +57,309 @@ namespace xla::gpu {
 namespace m = ::xla::match;
 
 namespace {
+
+// Strip logical views only; differently laid-out bitcasts can permute elements and must not participate.
+const HloInstruction* SkipRowReshapes(const HloInstruction* value) {
+  while (value->opcode() == HloOpcode::kReshape &&
+         !value->shape().is_dynamic()) {
+    value = value->operand(0);
+  }
+  return value;
+}
+
+bool S32Splat(const HloInstruction* value, int32_t expected) {
+  value = SkipRowReshapes(value);
+  if (value->opcode() == HloOpcode::kBroadcast) value = value->operand(0);
+  return value->opcode() == HloOpcode::kConstant &&
+         value->shape().element_type() == S32 &&
+         ShapeUtil::IsScalar(value->shape()) &&
+         value->literal().GetFirstElement<int32_t>() == expected;
+}
+
+bool IsColumnIota(const HloInstruction* value) {
+  if (value->shape().dimensions().size() != 2) return false;
+  if (value->opcode() == HloOpcode::kBroadcast &&
+      value->dimensions().size() == 1 && value->dimensions(0) == 1) {
+    value = value->operand(0);
+  }
+  const auto* iota = DynCast<HloIotaInstruction>(value);
+  return iota && iota->shape().element_type() == S32 &&
+         iota->iota_dimension() == iota->shape().dimensions().size() - 1;
+}
+
+// A sort carries its iota, so values remain a permutation even for tied or arbitrary keys.
+bool IsRowPermutation(const HloInstruction* value, int64_t rows) {
+  if (value->opcode() != HloOpcode::kGetTupleElement ||
+      value->tuple_index() != 1 || value->shape().is_dynamic() ||
+      !ShapeUtil::Compatible(value->shape(), ShapeUtil::MakeShape(S32, {rows})))
+    return false;
+  const auto* sort = value->operand(0);
+  if (sort->operand_count() < 2 ||
+      sort->operand(1)->opcode() != HloOpcode::kIota ||
+      !ShapeUtil::Compatible(sort->operand(1)->shape(), value->shape()))
+    return false;
+  if (sort->opcode() == HloOpcode::kSort) return true;
+  if (sort->opcode() != HloOpcode::kCustomCall || sort->operand_count() != 2)
+    return false;
+  auto target = sort->custom_call_target();
+  return target == kCubDeviceRadixSortUnassignedScratchSizeTarget ||
+         target == kCubDeviceRadixSortPairsSingleSegmentTarget ||
+         target == kCubDeviceRadixSortPairsTarget;
+}
+
+bool IsScalarAdd(const HloInstruction* op) {
+  auto* root = op->to_apply()->root_instruction();
+  // ReduceWindowRewriter can wrap a scan in a (carry, result) call.
+  if (root->opcode() == HloOpcode::kGetTupleElement) {
+    const auto* call = root->operand(0);
+    if (call->opcode() != HloOpcode::kCall || call->operand_count() != 2 ||
+        call->operand(0)->opcode() != HloOpcode::kParameter ||
+        call->operand(1)->opcode() != HloOpcode::kParameter ||
+        call->operand(0) == call->operand(1))
+      return false;
+    auto* tuple = call->to_apply()->root_instruction();
+    if (tuple->opcode() != HloOpcode::kTuple) return false;
+    root = tuple->mutable_operand(root->tuple_index());
+  }
+  return Match(root, m::AddAnyOrder(m::Parameter(0), m::Parameter(1)));
+}
+
+// A histogram of at most 'rows' unit updates is nonnegative and sums to at most 'rows'.
+bool IsBoundedHistogram(const HloInstruction* value, int64_t rows) {
+  const auto* counts = DynCast<HloScatterInstruction>(value);
+  if (!counts || counts->scatter_operand_count() != 1 ||
+      counts->shape().is_dynamic() || counts->shape().element_type() != S32 ||
+      counts->shape().dimensions().size() != 1 ||
+      !S32Splat(counts->operand(0), 0) || !S32Splat(counts->operand(2), 1) ||
+      counts->operand(2)->shape().is_dynamic() ||
+      ShapeUtil::ElementsIn(counts->operand(2)->shape()) > rows)
+    return false;
+  return IsScalarAdd(counts);
+}
+
+const HloInstruction* RowBroadcastInput(const HloInstruction* value) {
+  if (value->opcode() != HloOpcode::kBroadcast ||
+      value->dimensions().size() != 1 || value->dimensions(0) != 0 ||
+      value->shape().dimensions().size() != 2)
+    return nullptr;
+  return value->operand(0);
+}
+
+bool IsPrefixWindow(const HloInstruction* sum, int axis, bool exclusive) {
+  if (sum->opcode() != HloOpcode::kReduceWindow || sum->operand_count() != 2 ||
+      sum->window().dimensions_size() <= axis ||
+      !S32Splat(sum->operand(1), 0) || !IsScalarAdd(sum))
+    return false;
+  for (int i = 0; i < sum->window().dimensions_size(); ++i) {
+    const auto& w = sum->window().dimensions(i);
+    const int64_t size = i == axis ? sum->operand(0)->shape().dimensions(i) : 1;
+    if (w.size() != size ||
+        w.padding_low() != size - 1 + (exclusive && i == axis) ||
+        w.padding_high() != 0 || w.stride() != 1 || w.base_dilation() != 1 ||
+        w.window_dilation() != 1)
+      return false;
+  }
+  return true;
+}
+
+// When the prefix sum is tiled, check within-tile sums plus preceding tile totals for both slices and window geometries.
+bool IsExclusivePrefix(const HloInstruction* value,
+                       const HloInstruction* counts) {
+  if (!value || value->opcode() != HloOpcode::kSubtract ||
+      value->operand(1) != counts)
+    return false;
+  const auto* sum = SkipRowReshapes(value->operand(0));
+  if (IsPrefixWindow(sum, 0, false)) {
+    return SkipRowReshapes(sum->operand(0)) == counts &&
+           sum->shape().dimensions(0) == counts->shape().dimensions(0);
+  }
+  if (sum->opcode() != HloOpcode::kMap || sum->operand_count() != 2 ||
+      sum->shape().dimensions().size() != 2 || !IsScalarAdd(sum))
+    return false;
+  const auto* within = sum->operand(0);
+  if (!IsPrefixWindow(within, 1, false) ||
+      SkipRowReshapes(within->operand(0)) != counts)
+    return false;
+  const auto* carry = RowBroadcastInput(sum->operand(1));
+  if (!carry) return false;
+  const auto* first = SkipRowReshapes(carry);
+  if (first->opcode() != HloOpcode::kSlice ||
+      first->shape().dimensions().size() != 2 || first->slice_starts(0) != 0 ||
+      first->slice_starts(1) != 0 || first->slice_strides(0) != 1 ||
+      first->slice_strides(1) != 1 ||
+      first->shape().dimensions(0) != within->shape().dimensions(0) ||
+      first->shape().dimensions(1) != 1)
+    return false;
+  const auto* previous = first->operand(0);
+  if (!IsPrefixWindow(previous, 0, true)) return false;
+  const auto* last = previous->operand(0);
+  return last->opcode() == HloOpcode::kSlice && last->operand(0) == within &&
+         last->shape().dimensions(1) == 1 &&
+         last->shape().dimensions(0) == within->shape().dimensions(0) &&
+         last->slice_starts(0) == 0 && last->slice_strides(0) == 1 &&
+         last->slice_starts(1) == within->shape().dimensions(1) - 1;
+}
+
+// Each valid (group, slot) reads a distinct permutation position; out-of-bounds padding and missing destinations are handled separately.
+bool HasDisjointRowIndices(const HloInstruction* indices, int64_t rows) {
+  auto* order = SkipRowReshapes(indices);
+  if (order->opcode() != HloOpcode::kSelect) return false;
+  // Inner masked permutation is nonnegative, so the frontend's negative-index branch is unreachable.
+  auto* pred = order->operand(0);
+  if (pred->opcode() == HloOpcode::kCompare &&
+      pred->comparison_direction() == ComparisonDirection::kLt &&
+      pred->operand(0) == order->operand(2) && S32Splat(pred->operand(1), 0)) {
+    order = SkipRowReshapes(order->operand(2));
+  }
+  if (order->opcode() != HloOpcode::kSelect ||
+      order->shape().dimensions().size() != 2 ||
+      !S32Splat(order->operand(2), rows))
+    return false;
+  pred = order->operand(0);
+  if (pred->opcode() != HloOpcode::kCompare ||
+      pred->comparison_direction() != ComparisonDirection::kLt ||
+      !IsColumnIota(pred->operand(0)))
+    return false;
+  const auto* counts = RowBroadcastInput(pred->operand(1));
+  if (!counts || !IsBoundedHistogram(counts, rows)) return false;
+  const auto* gather = SkipRowReshapes(order->operand(1));
+  if (gather->opcode() != HloOpcode::kGather ||
+      !IsRowPermutation(gather->operand(0), rows) ||
+      gather->gather_slice_sizes().size() != 1 ||
+      gather->gather_slice_sizes()[0] != 1)
+    return false;
+  const auto& gd = gather->gather_dimension_numbers();
+  if (gd.start_index_map_size() != 1 || gd.start_index_map(0) != 0 ||
+      !gd.operand_batching_dims().empty() ||
+      !gd.start_indices_batching_dims().empty())
+    return false;
+  const auto* pos = SkipRowReshapes(gather->operand(1));
+  if (pos->opcode() != HloOpcode::kAdd ||
+      !ShapeUtil::Compatible(pos->shape(), order->shape()))
+    return false;
+  for (int i : {0, 1}) {
+    if (IsColumnIota(pos->operand(i)) &&
+        IsExclusivePrefix(RowBroadcastInput(pos->operand(1 - i)), counts))
+      return true;
+  }
+  return false;
+}
+
+// Fold one full-width single-use weighted slice per slot into its consumer instead of replacing a vector scatter with a gather.
+bool HasWeightedSlotUsers(const HloInstruction* view) {
+  const int64_t slots = view->shape().dimensions(1);
+  if (view->IsRoot() || view->user_count() != slots) return false;
+  absl::flat_hash_set<int64_t> seen;
+  for (const HloInstruction* slice : view->users()) {
+    if (slice->opcode() != HloOpcode::kSlice || slice->user_count() != 1 ||
+        slice->shape().dimensions(0) != view->shape().dimensions(0) ||
+        slice->shape().dimensions(1) != 1 ||
+        slice->shape().dimensions(2) != view->shape().dimensions(2) ||
+        !seen.insert(slice->slice_starts(1)).second)
+      return false;
+    const auto* user = slice->users().front();
+    if (user->opcode() == HloOpcode::kReshape && user->user_count() == 1)
+      user = user->users().front();
+    if (user->opcode() != HloOpcode::kMultiply) return false;
+  }
+  return true;
+}
+
+bool CanInvertRowScatter(HloScatterInstruction* scatter) {
+  if (scatter->scatter_operand_count() != 1 ||
+      scatter->shape().element_type() != F32 || scatter->shape().is_dynamic() ||
+      scatter->shape().dimensions().size() != 2 || scatter->has_sharding() ||
+      scatter->HasSideEffect() || !scatter->control_predecessors().empty() ||
+      !scatter->control_successors().empty() || scatter->user_count() != 1 ||
+      scatter->IsRoot() ||
+      scatter->users().front()->opcode() != HloOpcode::kReshape)
+    return false;
+  const int64_t rows = scatter->shape().dimensions(0);
+  const int64_t width = scatter->shape().dimensions(1);
+  const auto& view = scatter->users().front()->shape();
+  const auto& ids = scatter->operand(1)->shape();
+  const auto& updates = scatter->operand(2)->shape();
+  // Restrict to wide vectors immediately split into slots after batched projection; scalar scatters do not profit.
+  if (rows <= 0 || rows > std::numeric_limits<int32_t>::max() || width < 128 ||
+      view.dimensions().size() != 3 || view.dimensions(1) < 2 ||
+      view.dimensions(2) != width || ids.is_dynamic() ||
+      ids.element_type() != S32 || ids.dimensions().size() != 2 ||
+      ids.dimensions(1) != 1 || ids.dimensions(0) <= 0 ||
+      ids.dimensions(0) > std::numeric_limits<int32_t>::max() ||
+      updates.is_dynamic() || updates.dimensions().size() != 3 ||
+      updates.dimensions(0) != ids.dimensions(0) ||
+      updates.dimensions(1) != 1 || updates.dimensions(2) != width ||
+      scatter->operand(0)->opcode() != HloOpcode::kBroadcast ||
+      !ShapeUtil::IsScalar(scatter->operand(0)->operand(0)->shape()) ||
+      scatter->to_apply()->instruction_count() != 2 ||
+      !Match(scatter->to_apply()->root_instruction(), m::Parameter(1)))
+    return false;
+  const auto* dot = SkipRowReshapes(scatter->operand(2));
+  if (dot->opcode() != HloOpcode::kDot ||
+      dot->dot_dimension_numbers().lhs_batch_dimensions_size() != 1)
+    return false;
+  const auto& d = scatter->scatter_dimension_numbers();
+  return d.index_vector_dim() == 1 &&
+         d.scatter_dims_to_operand_dims_size() == 1 &&
+         d.scatter_dims_to_operand_dims(0) == 0 &&
+         d.input_batching_dims().empty() &&
+         d.scatter_indices_batching_dims().empty() &&
+         d.inserted_window_dims().empty() && d.update_window_dims_size() == 2 &&
+         d.update_window_dims(0) == 1 && d.update_window_dims(1) == 2 &&
+         HasWeightedSlotUsers(scatter->users().front()) &&
+         HasDisjointRowIndices(scatter->operand(1), rows);
+}
+
+// Replace a vector scatter with source-row scatter so gather and missing-row select fuse with downstream per-slot arithmetic.
+std::unique_ptr<HloInstruction> InvertRowScatter(
+    HloScatterInstruction* scatter) {
+  int64_t m = scatter->shape().dimensions(0);
+  int64_t n = scatter->operand(1)->shape().dimensions(0);
+  int64_t d = scatter->shape().dimensions(1);
+  auto add = [&](std::unique_ptr<HloInstruction> op) {
+    return scatter->AddInstruction(std::move(op));
+  };
+  const Shape scalar = ShapeUtil::MakeShape(S32, {});
+  const Shape vector = ShapeUtil::MakeShape(S32, {m});
+  const Shape source = ShapeUtil::MakeShape(S32, {n, 1});
+  auto* missing =
+      add(HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(-1)));
+  auto* init = add(HloInstruction::CreateBroadcast(vector, missing, {}));
+  auto* iota = add(HloInstruction::CreateIota(source, 0));
+  HloComputation::Builder builder("set_row_position");
+  builder.AddInstruction(HloInstruction::CreateParameter(0, scalar, "old"));
+  auto* row =
+      builder.AddInstruction(HloInstruction::CreateParameter(1, scalar, "row"));
+  auto* set = scatter->GetModule()->AddEmbeddedComputation(builder.Build(row));
+  ScatterDimensionNumbers sd;
+  sd.add_update_window_dims(1);
+  sd.add_scatter_dims_to_operand_dims(0);
+  sd.set_index_vector_dim(1);
+  auto* back = add(HloInstruction::CreateScatter(
+      vector, init, scatter->mutable_operand(1), iota, set, sd,
+      /*indices_are_sorted=*/false, /*unique_indices=*/false));
+  auto* valid = add(HloInstruction::CreateCompare(
+      ShapeUtil::MakeShape(PRED, {m}), back, init, ComparisonDirection::kNe));
+  auto* mask = add(HloInstruction::CreateBroadcast(
+      ShapeUtil::MakeShape(PRED, {m, d}), valid, {0}));
+  auto* positions = add(
+      HloInstruction::CreateReshape(ShapeUtil::MakeShape(S32, {m, 1}), back));
+  GatherDimensionNumbers gd;
+  gd.add_offset_dims(1);
+  gd.add_offset_dims(2);
+  gd.add_start_index_map(0);
+  gd.set_index_vector_dim(1);
+  // HLO gather clamps -1 to a valid row; the select restores the exact fill value.
+  auto* matrix = add(HloInstruction::CreateReshape(
+      ShapeUtil::MakeShape(F32, {n, d}), scatter->mutable_operand(2)));
+  auto* read =
+      add(HloInstruction::CreateGather(ShapeUtil::MakeShape(F32, {m, 1, d}),
+                                       matrix, positions, gd, {1, d}, false));
+  auto* restored = add(HloInstruction::CreateReshape(scatter->shape(), read));
+  return HloInstruction::CreateTernary(scatter->shape(), HloOpcode::kSelect,
+                                       mask, restored,
+                                       scatter->mutable_operand(0));
+}
 
 bool IsZeroInitial(const HloInstruction* value) {
   while (value->opcode() == HloOpcode::kBroadcast ||
@@ -261,6 +566,9 @@ absl::Status GpuAlgebraicSimplifierVisitor::HandleScatter(HloInstruction* hlo) {
   if (rocm == nullptr || rocm->gfx_version() != "gfx936" ||
       options_.is_layout_sensitive()) {
     return AlgebraicSimplifierVisitor::HandleScatter(hlo);
+  }
+  if (CanInvertRowScatter(scatter)) {
+    return ReplaceWithNewInstruction(scatter, InvertRowScatter(scatter));
   }
   std::optional<int64_t> group_size = ConsecutiveScatterGroupSize(scatter);
   if (!group_size.has_value()) {

@@ -758,5 +758,146 @@ TEST(ConfigAssignerPassCpuTest,
      MeasuredRowReusePreservesSharedAndObservableValues) {
   for (int mode : {4, 5, 6}) ABSL_ASSERT_OK(CheckMeasuredSelection(mode));
 }
+
+enum class RowCase {
+  kWin,
+  kReject,
+  kProfilerError,
+  kSplitK,
+  kShared,
+  kTiny,
+  kPrecision,
+  kWrongAxis,
+  kNoProfiler,
+  kTuneError,
+  kTunedSplitK,
+  kOtherBackend
+};
+
+absl::Status CheckTritonRows(RowCase mode) {
+  std::string hlo = R"(
+HloModule row_test
+projection {
+  w = f32[3,2]{1,0} parameter(0)
+  g = f32[4]{0} parameter(1)
+  x = f32[2,3]{1,0} parameter(2)
+  bx = f32[2,2,3]{2,1,0} broadcast(x), dimensions={0,2}
+  v = f32[4,3]{1,0} bitcast(bx)
+  d = f32[4,2]{1,0} dot(v,w), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  bg = f32[4,2]{1,0} broadcast(g), dimensions={0}
+  ROOT y = f32[4,2]{1,0} multiply(d,bg)
+}
+combine {
+  p = f32[4,2]{1,0} parameter(0)
+  a = f32[2,2]{1,0} slice(p), slice={[0:4:2],[0:2]}
+  b = f32[2,2]{1,0} slice(p), slice={[1:4:2],[0:2]}
+  ROOT sum = f32[2,2]{1,0} add(a,b)
+}
+ENTRY main {
+  x = f32[2,3]{1,0} parameter(0)
+  w = f32[3,2]{1,0} parameter(1)
+  g = f32[4]{0} parameter(2)
+  mm = f32[4,2]{1,0} fusion(w,g,x), kind=kCustom, calls=projection, backend_config={"fusion_backend_config":{"kind":"__triton_gemm","triton_gemm_config":{"block_m":"2","block_k":"8","block_n":"16","split_k":"1","group_size":"4"}}}
+  ROOT out = f32[2,2]{1,0} fusion(mm), kind=kLoop, calls=combine
+}
+)";
+  if (mode == RowCase::kWrongAxis) hlo.replace(hlo.find("{0,2}"), 5, "{1,2}");
+  if (mode == RowCase::kPrecision)
+    hlo.insert(hlo.find("\n  bg ="), ", operand_precision={highest,highest}");
+  ABSL_ASSIGN_OR_RETURN(auto module, ParseAndReturnUnverifiedModule(hlo));
+  auto* entry = module->entry_computation();
+  auto* loop = entry->root_instruction();
+  auto* gemm = loop->mutable_operand(0);
+  ABSL_ASSIGN_OR_RETURN(auto backend, gemm->backend_config<GpuBackendConfig>());
+  auto* config = backend.mutable_fusion_backend_config();
+  if (mode == RowCase::kSplitK)
+    config->mutable_triton_gemm_config()->set_split_k(2);
+  if (mode == RowCase::kTiny)
+    config->mutable_triton_gemm_config()->set_block_m(4);
+  if (mode == RowCase::kOtherBackend) config->set_kind("__other");
+  ABSL_RETURN_IF_ERROR(gemm->set_backend_config(backend));
+  if (mode == RowCase::kShared) {
+    entry->set_root_instruction(
+        entry->AddInstruction(HloInstruction::CreateTuple({loop, gemm})), true);
+  }
+  const auto before = module->Clone();
+  const std::string text = module->ToString();
+  bool measured = false;
+  RegularRowGemmEvaluator evaluate =
+      [&](const HloModule& baseline,
+          const HloModule& candidate) -> absl::StatusOr<Decision> {
+    measured = true;
+    TF_RET_CHECK(module->ToString() == text);
+    TF_RET_CHECK(baseline.entry_computation()->num_parameters() == 3);
+    TF_RET_CHECK(candidate.entry_computation()->num_parameters() == 3);
+    TF_RET_CHECK(candidate.ToString().find("f32[2,2,2]") != std::string::npos);
+    if (mode == RowCase::kProfilerError)
+      return absl::InternalError("test profiler failed");
+    if (mode == RowCase::kReject)
+      return Decision::Forbid("test output differs");
+    return Decision::Allow();
+  };
+  if (mode == RowCase::kNoProfiler) evaluate = nullptr;
+  bool tuned = false;
+  auto tune = [&](HloInstruction* compact) -> absl::Status {
+    tuned = true;
+    TF_RET_CHECK(module->ToString() == text);
+    ABSL_ASSIGN_OR_RETURN(auto pending,
+                          compact->backend_config<GpuBackendConfig>());
+    TF_RET_CHECK(!pending.fusion_backend_config().has_triton_gemm_config());
+    if (mode == RowCase::kTuneError)
+      return absl::InternalError("test tuning failed");
+    auto* tile = config->mutable_triton_gemm_config();
+    tile->set_group_size(2);
+    if (mode == RowCase::kTunedSplitK) tile->set_split_k(2);
+    return compact->set_backend_config(backend);
+  };
+  ABSL_ASSIGN_OR_RETURN(bool changed,
+                        SelectRepeatedTritonGemm(gemm, tune, evaluate));
+  TF_RET_CHECK(tuned == (measured || mode == RowCase::kTuneError ||
+                         mode == RowCase::kTunedSplitK));
+  TF_RET_CHECK(measured == (mode == RowCase::kWin || mode == RowCase::kReject ||
+                            mode == RowCase::kProfilerError));
+  TF_RET_CHECK(changed == (mode == RowCase::kWin));
+  if (!changed) {
+    TF_RET_CHECK(module->ToString() == text);
+    return absl::OkStatus();
+  }
+  ABSL_RETURN_IF_ERROR(HloVerifier(true, false).Run(module.get()).status());
+  TF_RET_CHECK(loop->operand_count() == 2);
+  for (auto* op : loop->operands()) {
+    if (op->opcode() == HloOpcode::kParameter) continue;
+    TF_RET_CHECK(op->IsCustomFusion());
+    TF_RET_CHECK(op->shape().dimensions(0) == 2);
+    ABSL_ASSIGN_OR_RETURN(auto winner, op->backend_config<GpuBackendConfig>());
+    TF_RET_CHECK(winner.SerializeAsString() == backend.SerializeAsString());
+  }
+  Literal x = LiteralUtil::CreateR2<float>({{1, -2, 3}, {4, 5, -6}});
+  Literal w = LiteralUtil::CreateR2<float>({{2, 1}, {4, 3}, {5, -1}});
+  Literal g = LiteralUtil::CreateR1<float>({0.25f, 0.75f, 0.5f, -0.125f});
+  std::vector<const Literal*> args{&x, &w, &g};
+  ABSL_ASSIGN_OR_RETURN(Literal expected,
+                        HloEvaluator().Evaluate(*before, args));
+  ABSL_ASSIGN_OR_RETURN(Literal actual, HloEvaluator().Evaluate(*module, args));
+  TF_RET_CHECK(expected.size_bytes() == actual.size_bytes());
+  TF_RET_CHECK(std::memcmp(expected.untyped_data(), actual.untyped_data(),
+                           actual.size_bytes()) == 0);
+  return absl::OkStatus();
+}
+
+TEST(ConfigAssignerPassCpuTest, CompactTritonCommitsMeasuredTileAndWeights) {
+  ABSL_ASSERT_OK(CheckTritonRows(RowCase::kWin));
+}
+
+TEST(ConfigAssignerPassCpuTest, CompactTritonRetainsOriginalOnRejection) {
+  for (auto mode :
+       {RowCase::kReject, RowCase::kProfilerError, RowCase::kSplitK,
+        RowCase::kShared, RowCase::kTiny, RowCase::kPrecision,
+        RowCase::kWrongAxis, RowCase::kNoProfiler, RowCase::kTuneError,
+        RowCase::kTunedSplitK, RowCase::kOtherBackend}) {
+    ABSL_ASSERT_OK(CheckTritonRows(mode));
+  }
+}
+
 } // namespace
 } // namespace xla::gpu

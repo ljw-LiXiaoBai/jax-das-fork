@@ -19,6 +19,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/autotuner/triton.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -79,6 +80,42 @@ namespace xla {
 namespace gpu {
 
 namespace {
+
+// On gfx936 a two-stage K=16 rectangle keeps a wider result strip in registers; extra stages exceed LDS or spill.
+bool IsAlignedF32BatchedDot(const HloDotInstruction& dot) {
+  if (!dot.IsRoot() || dot.operand_count() != 2 ||
+      dot.operand(0)->opcode() != HloOpcode::kParameter ||
+      dot.operand(1)->opcode() != HloOpcode::kParameter ||
+      dot.precision_config().algorithm() != PrecisionConfig::ALG_UNSET)
+    return false;
+  for (const auto precision : dot.precision_config().operand_precision()) {
+    if (precision != PrecisionConfig::DEFAULT) return false;
+  }
+  auto is_matrix_batch = [](const Shape& shape) {
+    return shape.element_type() == F32 && shape.is_static() &&
+           shape.dimensions().size() == 3 && shape.has_layout() &&
+           shape.layout().minor_to_major(0) == 2 &&
+           shape.layout().minor_to_major(1) == 1 &&
+           shape.layout().minor_to_major(2) == 0;
+  };
+  if (!is_matrix_batch(dot.shape()) ||
+      !is_matrix_batch(dot.operand(0)->shape()) ||
+      !is_matrix_batch(dot.operand(1)->shape()))
+    return false;
+  const auto& d = dot.dot_dimension_numbers();
+  if (d.lhs_batch_dimensions_size() != 1 || d.lhs_batch_dimensions(0) != 0 ||
+      d.rhs_batch_dimensions_size() != 1 || d.rhs_batch_dimensions(0) != 0 ||
+      d.lhs_contracting_dimensions_size() != 1 ||
+      d.lhs_contracting_dimensions(0) != 2 ||
+      d.rhs_contracting_dimensions_size() != 1 ||
+      d.rhs_contracting_dimensions(0) != 1)
+    return false;
+  const int64_t m = dot.shape().dimensions(1);
+  const int64_t n = dot.shape().dimensions(2);
+  const int64_t k = dot.operand(0)->shape().dimensions(2);
+  return dot.shape().dimensions(0) > 1 && m >= 128 && n >= 256 && k >= 16 &&
+         m % 128 == 0 && n % 256 == 0 && k % 16 == 0;
+}
 
 bool IsWarpSpecializationAvailable(
     se::GpuComputeCapability compute_capability) {
@@ -234,6 +271,17 @@ TritonBackend::GetSupportedConfigsForDot(const HloInstruction* instr) {
   }
 
   VLOG(1) << "Restricting configs to the default set.";
+  const auto* rocm = target_config()
+                         .device_description.gpu_compute_capability()
+                         .rocm_compute_capability();
+  if (rocm != nullptr && rocm->gfx_version() == "gfx936" &&
+      !debug_options().xla_gpu_experimental_enable_tiling_propagation() &&
+      IsAlignedF32BatchedDot(*dot)) {
+    auto hints = default_configs;
+    hints.emplace_back(128, 256, 16, /*num_stages=*/2, /*num_warps=*/4);
+    return search_space.GenerateAndOptimizeConfigs(hints,
+                                                   autotune_warp_specialization);
+  }
   return search_space.GenerateAndOptimizeConfigs(default_configs,
                                                  autotune_warp_specialization);
 }

@@ -950,5 +950,152 @@ TEST(GpuRegularGatherRegression, RegularGatherPreservesBitsAndChecksPattern) {
   EXPECT_EQ(count, 28);
 }
 
+absl::Status CheckInverse() {
+  const std::string hlo = R"(
+HloModule invert
+less {
+ a = s32[] parameter(0)
+ b = s32[] parameter(1)
+ u = s32[] parameter(2)
+ v = s32[] parameter(3)
+ ROOT cmp = pred[] compare(a,b), direction=LT
+}
+sum {
+ a = s32[] parameter(0)
+ b = s32[] parameter(1)
+ ROOT res = s32[] add(a,b)
+}
+put {
+ a = f32[] parameter(0)
+ ROOT b = f32[] parameter(1)
+}
+ENTRY main {
+ ids = s32[8] parameter(0)
+ x = f32[4,3,2] parameter(1)
+ w = f32[4,2,128] parameter(2)
+ i = s32[8] iota(), iota_dimension=0
+ sorted = (s32[8],s32[8]) sort(ids,i), dimensions={0}, is_stable=true, to_apply=less
+ perm = s32[8] get-tuple-element(sorted), index=1
+ zero = s32[] constant(0)
+ one = s32[] constant(1)
+ missing = s32[] constant(8)
+ init = s32[4] broadcast(zero), dimensions={}
+ indices = s32[8,1] reshape(ids)
+ ones = s32[8,1] broadcast(one), dimensions={}
+ hist = s32[4] scatter(init,indices,ones), update_window_dims={1}, inserted_window_dims={}, scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=sum
+ scan = s32[4] reduce-window(hist,zero), window={size=4 pad=3_0}, to_apply=sum
+ start = s32[4] subtract(scan,hist)
+ base = s32[4,3] broadcast(start), dimensions={0}
+ limit = s32[4,3] broadcast(hist), dimensions={0}
+ slot = s32[4,3] iota(), iota_dimension=1
+ pos = s32[4,3] add(base,slot)
+ addr = s32[12,1] reshape(pos)
+ rows = s32[12,1] gather(perm,addr), offset_dims={1}, collapsed_slice_dims={}, start_index_map={0}, index_vector_dim=1, slice_sizes={1}
+ order = s32[4,3] reshape(rows)
+ valid = pred[4,3] compare(slot,limit), direction=LT
+ pad = s32[4,3] broadcast(missing), dimensions={}
+ masked = s32[4,3] select(valid,order,pad)
+ idx = s32[12,1] reshape(masked)
+ dot = f32[4,3,128] dot(x,w), lhs_batch_dims={0}, rhs_batch_dims={0}, lhs_contracting_dims={2}, rhs_contracting_dims={1}
+ data = f32[12,1,128] reshape(dot)
+ fill = f32[] constant(-7)
+ dst = f32[8,128] broadcast(fill), dimensions={}
+ s = f32[8,128] scatter(dst,idx,data), update_window_dims={1,2}, inserted_window_dims={}, scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=put
+ view = f32[4,2,128] reshape(s)
+ slot0 = f32[4,1,128] slice(view), slice={[0:4],[0:1],[0:128]}
+ slot1 = f32[4,1,128] slice(view), slice={[0:4],[1:2],[0:128]}
+ gate = f32[4,1,128] parameter(3)
+ a = f32[4,1,128] multiply(slot0,gate)
+ b = f32[4,1,128] multiply(slot1,gate)
+ ROOT out = f32[4,1,128] add(a,b)
+}
+)";
+  for (int mode = 0; mode < 12; ++mode) {
+    std::string text = hlo;
+    if (mode == 1)
+      text = absl::StrReplaceAll(text, {{"constant(8)", "constant(0)"}});
+    if (mode == 2)
+      text = absl::StrReplaceAll(text, {{"compare(slot,limit), direction=LT",
+                                         "compare(slot,limit), direction=LE"}});
+    if (mode == 3) text = absl::StrReplaceAll(text, {{"index=1", "index=0"}});
+    if (mode == 4)
+      text = absl::StrReplaceAll(
+          text, {{"subtract(scan,hist)", "subtract(hist,scan)"}});
+    if (mode == 5)
+      text = absl::StrReplaceAll(text, {{"size=4 pad=3_0", "size=4 pad=2_1"}});
+    if (mode == 6)
+      text =
+          absl::StrReplaceAll(text, {{"broadcast(one)", "broadcast(missing)"}});
+    if (mode == 7)
+      text = absl::StrReplaceAll(
+          text, {{"ROOT b = f32[] parameter(1)",
+                  "b = f32[] parameter(1)\n ROOT z = f32[] add(a,b)"}});
+    if (mode == 8)
+      text =
+          absl::StrReplaceAll(text, {{"iota_dimension=1", "iota_dimension=0"}});
+    if (mode == 10)
+      text = absl::StrReplaceAll(text,
+                                 {{"multiply(slot0,gate)", "add(slot0,gate)"}});
+    if (mode == 11) text = absl::StrReplaceAll(text, {{"[1:2]", "[0:1]"}});
+    ABSL_ASSIGN_OR_RETURN(auto module, ParseAndReturnUnverifiedModule(text));
+    ABSL_RETURN_IF_ERROR(HloVerifier(false, false).Run(module.get()).status());
+    auto original = module->Clone();
+    for (int i = 0; i < 4; i++) {
+      ABSL_RETURN_IF_ERROR(
+          GpuAlgebraicSimplifier(
+              AlgebraicSimplifierOptions{},
+              se::GpuComputeCapability{
+                  se::RocmComputeCapability{mode == 9 ? "gfx938" : "gfx936"}})
+              .Run(module.get())
+              .status());
+    }
+    ABSL_RETURN_IF_ERROR(HloVerifier(false, false).Run(module.get()).status());
+    bool inverted = false;
+    for (auto* op : module->entry_computation()->instructions()) {
+      if (op->opcode() == HloOpcode::kScatter &&
+          op->shape().element_type() == S32 && op->shape().dimensions(0) == 8)
+        inverted = true;
+    }
+    if (inverted != (mode == 0))
+      return absl::InternalError("unexpected inverse decision " +
+                                 std::to_string(mode));
+    if (!inverted) continue;
+    Literal x(ShapeUtil::MakeShape(F32, {4, 3, 2}));
+    Literal w(ShapeUtil::MakeShape(F32, {4, 2, 128}));
+    for (int g = 0; g < 4; g++) {
+      for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 2; j++)
+          x.Set<float>({g, i, j}, float(10 * g + 2 * i + j));
+      for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 128; j++)
+          w.Set<float>({g, i, j}, float(g + i - j % 7));
+    }
+    for (auto ids :
+         std::vector<std::vector<int32_t>>{{3, 0, 2, 0, 1, 3, 2, 1},
+                                           {2, 2, 2, 2, 2, 0, 0, 3},
+                                           {0, 1, 2, 3, 0, 1, 2, 3},
+                                           {1, 1, 1, 1, 1, 1, 1, 1}}) {
+      Literal input = LiteralUtil::CreateR1<int32_t>(ids);
+      Literal scales(ShapeUtil::MakeShape(F32, {4, 1, 128}));
+      for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 128; j++)
+          scales.Set<float>({i, 0, j}, float(i + 1));
+      std::vector<const Literal*> args{&input, &x, &w, &scales};
+      ABSL_ASSIGN_OR_RETURN(Literal a,
+                            HloEvaluator().Evaluate(*original, args));
+      ABSL_ASSIGN_OR_RETURN(Literal b, HloEvaluator().Evaluate(*module, args));
+      if (a.size_bytes() != b.size_bytes() ||
+          std::memcmp(a.untyped_data(), b.untyped_data(), a.size_bytes()) != 0)
+        return absl::InternalError("row inversion changed scatter output");
+    }
+  }
+  return absl::OkStatus();
+}
+
+TEST(GpuInverseScatterTest, PreservesMissingRowsAndRejectsUnprovenIndices) {
+  const auto status = CheckInverse();
+  EXPECT_TRUE(status.ok()) << status;
+}
+
 }  // namespace
 }  // namespace xla::gpu

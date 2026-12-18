@@ -60,6 +60,7 @@ limitations under the License.
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/platform/env.h"
+#include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/testing/temporary_directory.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
 #include "xla/xla.pb.h"
@@ -170,16 +171,73 @@ class TritonBackendTest : public HloHardwareIndependentTestBase,
   mlir::MLIRContext mlir_context_;
 };
 
+TEST_P(TritonBackendTest, WideTwoStageCandidateForAlignedF32Batches) {
+  constexpr char kBatch[] = R"(
+HloModule batch
+computation {
+  lhs = f32[4,384,1024]{2,1,0} parameter(0)
+  rhs = f32[4,1024,2048]{2,1,0} parameter(1)
+  ROOT dot = f32[4,384,2048]{2,1,0} dot(lhs, rhs), lhs_batch_dims={0},
+    lhs_contracting_dims={2}, rhs_batch_dims={0}, rhs_contracting_dims={1}
+}
+ENTRY main {
+  lhs = f32[4,384,1024]{2,1,0} parameter(0)
+  rhs = f32[4,1024,2048]{2,1,0} parameter(1)
+  ROOT fusion = f32[4,384,2048]{2,1,0} fusion(lhs, rhs), kind=kCustom,
+    calls=computation, backend_config={"fusion_backend_config":{"kind":"__triton_gemm"}}
+})";
+  auto& device = target_config_.device_description;
+  device.set_registers_per_block_limit(65536);
+  device.set_shared_memory_per_block_optin(65536);
+  debug_options_.set_xla_gpu_exhaustive_tiling_search(false);
+  struct Case {
+    const char* arch;
+    const char* from;
+    const char* to;
+    bool eligible;
+  };
+  const Case cases[] = {
+      {"gfx936", "f32", "f32", true},
+      {"gfx936", "384", "383", false},
+      {"gfx936", "2048", "2050", false},
+      {"gfx936", "1024", "1025", false},
+      {"gfx936", "[4,", "[1,", false},
+      {"gfx936", "rhs_contracting_dims={1}",
+       "rhs_contracting_dims={1}, operand_precision={highest,highest}", false},
+      {"gfx938", "f32", "f32", false},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(absl::StrCat(c.arch, " ", c.to));
+    device.set_gpu_compute_capability(
+        se::GpuComputeCapability{se::RocmComputeCapability{c.arch}});
+    TF_ASSERT_OK_AND_ASSIGN(auto module,
+                         ParseAndReturnVerifiedModule(
+                             absl::StrReplaceAll(kBatch, {{c.from, c.to}})));
+    TF_ASSERT_OK_AND_ASSIGN(auto configs,
+                         backend_.GetSupportedConfigs(
+                             *module->entry_computation()->root_instruction()));
+    auto wide_count =
+        std::count_if(configs.begin(), configs.end(), [](const auto& item) {
+          const auto& t = item->triton();
+          return t.block_m() == 128 && t.block_n() == 256 &&
+                 t.block_k() == 16 && t.num_warps() == 4 &&
+                 t.num_stages() == 2 && t.waves_per_eu() == 0;
+        });
+    EXPECT_EQ(wide_count, c.eligible && !GetParam() ? 1 : 0);
+    EXPECT_GT(configs.size(), wide_count);
+  }
+}
+
 TEST_P(TritonBackendTest, GroupedDotCandidatesFollowArchitectureAndDtype) {
   for (const char* arch : {"gfx936", "gfx938", "gfx90a"}) {
     target_config_.device_description.set_gpu_compute_capability(
         se::GpuComputeCapability{se::RocmComputeCapability{arch}});
     for (const char* dtype : {"f32", "f16", "bf16"}) {
       SCOPED_TRACE(absl::StrCat(arch, ":", dtype));
-      ASSERT_OK_AND_ASSIGN(auto module,
+      TF_ASSERT_OK_AND_ASSIGN(auto module,
                            ParseAndReturnVerifiedModule(absl::StrReplaceAll(
                                kSimpleGemmFusionHlo, {{"f32", dtype}})));
-      ASSERT_OK_AND_ASSIGN(
+      TF_ASSERT_OK_AND_ASSIGN(
           auto configs, backend_.GetSupportedConfigs(
                             *module->entry_computation()->root_instruction()));
       const bool has_grouped = std::any_of(
@@ -199,9 +257,9 @@ TEST_P(TritonBackendTest, GroupedDotCandidatesFollowArchitectureAndDtype) {
 TEST_P(TritonBackendTest, CudaKeepsUngroupedDotCandidates) {
   target_config_.device_description.set_gpu_compute_capability(
       se::GpuComputeCapability{se::CudaComputeCapability::Ampere()});
-  ASSERT_OK_AND_ASSIGN(auto module,
+  TF_ASSERT_OK_AND_ASSIGN(auto module,
                        ParseAndReturnVerifiedModule(kSimpleGemmFusionHlo));
-  ASSERT_OK_AND_ASSIGN(auto configs,
+  TF_ASSERT_OK_AND_ASSIGN(auto configs,
                        backend_.GetSupportedConfigs(
                            *module->entry_computation()->root_instruction()));
   for (const auto& config : configs) {
@@ -210,7 +268,7 @@ TEST_P(TritonBackendTest, CudaKeepsUngroupedDotCandidates) {
 }
 
 TEST_P(TritonBackendTest, GetSupportedConfigs) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
 
   absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>> configs =
@@ -234,10 +292,10 @@ TEST_P(TritonBackendTest, GetSupportedConfigs) {
 }
 
 TEST_P(TritonBackendTest, GetSupportedConfigsWithEstimates) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
 
-  ASSERT_OK_AND_ASSIGN(std::vector<CodegenBackend::EstimatedConfig> configs,
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<CodegenBackend::EstimatedConfig> configs,
                        backend_.GetSupportedConfigsWithEstimates(
                            *module->entry_computation()->root_instruction()));
   ASSERT_THAT(configs, Not(IsEmpty()));
@@ -251,7 +309,7 @@ TEST_P(TritonBackendTest, GetSupportedConfigsWithEstimates) {
 }
 
 TEST_P(TritonBackendTest, GetSupportedConfigsForScaledDot) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kScaledDotHlo));
   HloInstruction* fusion_instr =
       module->entry_computation()->root_instruction();
@@ -262,9 +320,9 @@ TEST_P(TritonBackendTest, GetSupportedConfigsForScaledDot) {
 }
 
 TEST_P(TritonBackendTest, GetSupportedConfigsWithEstimatesForScaledDot) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kScaledDotHlo));
-  ASSERT_OK_AND_ASSIGN(std::vector<CodegenBackend::EstimatedConfig> configs,
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<CodegenBackend::EstimatedConfig> configs,
                        backend_.GetSupportedConfigsWithEstimates(
                            *module->entry_computation()->root_instruction()));
   ASSERT_THAT(configs, Not(IsEmpty()));
@@ -276,18 +334,18 @@ TEST_P(TritonBackendTest, GetSupportedConfigsWithEstimatesForScaledDot) {
 }
 
 TEST_P(TritonBackendTest, GetAndApplyConfigForScaledDot) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kScaledDotHlo));
   HloInstruction* fusion_instr =
       module->entry_computation()->root_instruction();
-  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
                        backend_.GetSupportedConfigs(*fusion_instr));
   ASSERT_THAT(configs, Not(IsEmpty()));
   EXPECT_THAT(backend_.ApplyConfig(*fusion_instr, *configs[0]), IsOk());
 }
 
 TEST_P(TritonBackendTest, GetSupportedConfigsRestrictedDefaultSearch) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
   absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>> default_configs =
       backend_.GetSupportedConfigs(
@@ -302,7 +360,7 @@ TEST_P(TritonBackendTest, GetSupportedConfigsRestrictedDefaultSearch) {
 }
 
 TEST_P(TritonBackendTest, GetSupportedConfigsForUnsupportedInstruction) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
   HloInstruction* unsupported_instr = module->entry_computation()
                                           ->root_instruction()
@@ -316,7 +374,7 @@ TEST_P(TritonBackendTest, GetSupportedConfigsForUnsupportedInstruction) {
 
 TEST_P(TritonBackendTest,
        GetSupportedConfigsWithEstimatesForUnsupportedInstruction) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
   HloInstruction* unsupported_instr = module->entry_computation()
                                           ->root_instruction()
@@ -327,7 +385,7 @@ TEST_P(TritonBackendTest,
 }
 
 TEST_P(TritonBackendTest, GetDefaultConfigReturnsUnimplementedError) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
   EXPECT_THAT(backend_.GetDefaultConfig(
                   *module->entry_computation()->root_instruction()),
@@ -335,9 +393,9 @@ TEST_P(TritonBackendTest, GetDefaultConfigReturnsUnimplementedError) {
 }
 
 TEST_P(TritonBackendTest, Compile) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
-  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
                        backend_.GetSupportedConfigs(
                            *(module->entry_computation()->root_instruction())));
   ASSERT_THAT(configs, Not(IsEmpty()));
@@ -356,7 +414,7 @@ TEST_P(TritonBackendTest, AmpereUsesMoreThanTwoStages) {
   target_config_.device_description.set_gpu_compute_capability(
       se::GpuComputeCapability{ampere_cap});
 
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kSimpleGemmFusionHlo));
 
   absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>> configs =
@@ -428,7 +486,7 @@ TEST_P(TritonBackendTest, ScaledDotConfigsAreGenerated) {
   target_config_.device_description.set_gpu_compute_capability(
       se::GpuComputeCapability{blackwell_cap});
 
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kScaledDotHlo));
 
   absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>> configs =
@@ -438,7 +496,7 @@ TEST_P(TritonBackendTest, ScaledDotConfigsAreGenerated) {
   EXPECT_GT(configs.value().size(), 0);
 
   debug_options_.set_xla_gpu_exhaustive_tiling_search(true);
-  ASSERT_OK_AND_ASSIGN(
+  TF_ASSERT_OK_AND_ASSIGN(
       std::vector<std::unique_ptr<BackendConfig>> exhaustive_configs,
       backend_.GetSupportedConfigs(
           *(module->entry_computation()->root_instruction())));
@@ -473,10 +531,10 @@ TEST_P(TritonBackendTest, TmaRunCorrectlyForDotsOfBroadcasts) {
       backend_config={"fusion_backend_config":{"kind":"__triton_gemm"}}
   })";
 
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kBroadcastDotHlo));
 
-  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
                        backend_.GetSupportedConfigs(
                            *(module->entry_computation()->root_instruction())));
   ASSERT_THAT(configs, Not(IsEmpty()));
@@ -490,7 +548,7 @@ TEST_P(TritonBackendTest, TmaConfigsAreGeneratedOnlyForHopperAndWorkCorrectly) {
     GTEST_SKIP() << "Not supported on ROCm.";
   }
 
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kSimpleGemmFusionHlo));
 
   auto has_tma =
@@ -509,7 +567,7 @@ TEST_P(TritonBackendTest, TmaConfigsAreGeneratedOnlyForHopperAndWorkCorrectly) {
     se::CudaComputeCapability ampere_cap{se::CudaComputeCapability::kAmpere, 0};
     target_config_.device_description.set_gpu_compute_capability(
         se::GpuComputeCapability{ampere_cap});
-    ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+    TF_ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
                          backend_.GetSupportedConfigs(*(
                              module->entry_computation()->root_instruction())));
     EXPECT_FALSE(has_tma(configs));
@@ -517,12 +575,12 @@ TEST_P(TritonBackendTest, TmaConfigsAreGeneratedOnlyForHopperAndWorkCorrectly) {
 
   // Hopper
   {
-    ASSERT_OK_AND_ASSIGN(auto target_config_proto,
+    TF_ASSERT_OK_AND_ASSIGN(auto target_config_proto,
                          GetGpuTargetConfig(GpuModel::H100_SXM));
-    ASSERT_OK_AND_ASSIGN(auto hopper_config,
+    TF_ASSERT_OK_AND_ASSIGN(auto hopper_config,
                          GpuTargetConfig::FromProto(target_config_proto));
     target_config_ = hopper_config;
-    ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+    TF_ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
                          backend_.GetSupportedConfigs(*(
                              module->entry_computation()->root_instruction())));
     EXPECT_TRUE(has_tma(configs));
@@ -557,9 +615,9 @@ TEST_P(TritonBackendTest, GetOverriddenConfigs) {
       tsl::protobuf::TextFormat::PrintToString(gemm_config, &gemm_config_str));
 
   debug_options_.set_xla_gpu_override_gemm_autotuner(gemm_config_str);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kSimpleGemmFusionHlo));
-  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
                        backend_.GetSupportedConfigs(
                            *(module->entry_computation()->root_instruction())));
 
@@ -570,7 +628,7 @@ TEST_P(TritonBackendTest, GetOverriddenConfigs) {
 }
 
 TEST_P(TritonBackendTest, GetOverriddenConfigsFromFile) {
-  ASSERT_OK_AND_ASSIGN(
+  TF_ASSERT_OK_AND_ASSIGN(
       tsl::testing::TemporaryDirectory temp_dir,
       tsl::testing::TemporaryDirectory::CreateForCurrentTestcase());
   const std::string file_path =
@@ -589,13 +647,13 @@ TEST_P(TritonBackendTest, GetOverriddenConfigsFromFile) {
   std::string gemm_configs_str;
   ASSERT_TRUE(tsl::protobuf::TextFormat::PrintToString(gemm_configs,
                                                        &gemm_configs_str));
-  EXPECT_OK(
+  ABSL_EXPECT_OK(
       tsl::WriteStringToFile(tsl::Env::Default(), file_path, gemm_configs_str));
 
   debug_options_.set_xla_gpu_gemm_autotuner_override_file(file_path);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kSimpleGemmFusionHlo));
-  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
                        backend_.GetSupportedConfigs(
                            *(module->entry_computation()->root_instruction())));
 
@@ -619,7 +677,7 @@ TEST_P(TritonBackendTest, WarpSpecializationConfigsAreGenerated) {
       true);
   debug_options_.set_xla_gpu_exhaustive_tiling_search(true);
 
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kSimpleGemmFusionHlo));
 
   absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>> configs =
@@ -661,11 +719,11 @@ TEST_P(TritonBackendTest, WarpSpecializationConfigsDoNotHaveNumStagesTwo) {
 
   HloModuleConfig config;
   config.set_debug_options(debug_options_);
-  ASSERT_OK_AND_ASSIGN(
+  TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<HloModule> module,
       ParseAndReturnVerifiedModule(kSimpleGemmFusionHlo, config));
 
-  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
                        backend_.GetSupportedConfigs(
                            *(module->entry_computation()->root_instruction())));
   EXPECT_GT(configs.size(), 0);
@@ -702,10 +760,10 @@ ENTRY e {
   y = f16[64,6144]{1,0} parameter(1)
   ROOT fusion = f16[128,6144]{1,0} fusion(x, y), kind=kCustom, calls=fused_computation, backend_config={"fusion_backend_config":{"kind":"__triton_gemm"}}
 })";
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kInt8GemmHlo));
   HloInstruction* root = module->entry_computation()->root_instruction();
-  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
                        backend_.GetSupportedConfigs(*root));
   ASSERT_THAT(configs, Not(IsEmpty()));
   EXPECT_THAT(backend_.Compile(*root, *configs[0]), IsOk());
@@ -727,10 +785,10 @@ ENTRY e {
   y = f16[256,6144]{1,0} parameter(1)
   ROOT fusion = f16[128,6144]{1,0} fusion(x, y), kind=kCustom, calls=fused_computation, backend_config={"fusion_backend_config":{"kind":"__triton_gemm"}}
 })";
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kInt8Gemm256Hlo));
   HloInstruction* root = module->entry_computation()->root_instruction();
-  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
                        backend_.GetSupportedConfigs(*root));
   ASSERT_THAT(configs, Not(IsEmpty()));
   EXPECT_THAT(backend_.Compile(*root, *configs[0]), IsOk());
@@ -751,10 +809,10 @@ ENTRY e {
   p1 = f16[16384,32]{1,0} parameter(1)
   ROOT fusion = f16[32,32]{1,0} fusion(p0, p1), kind=kCustom, calls=fused_computation, backend_config={"fusion_backend_config":{"kind":"__triton_gemm"}}
 })";
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
   HloInstruction* root = module->entry_computation()->root_instruction();
-  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
                        backend_.GetSupportedConfigs(*root));
   ASSERT_THAT(configs, Not(IsEmpty()));
   EXPECT_THAT(backend_.Compile(*root, *configs[0]), IsOk());
@@ -794,10 +852,10 @@ ENTRY entry_computation {
   ROOT micro_kernel = f32[64,32,128]{2,1,0} fusion(p0, p1), kind=kCustom, calls=gemm_fusion_dot_computation, backend_config={"operation_queue_id":"0","fusion_backend_config":{"kind":"__triton_gemm"},"force_earliest_schedule":false,"reification_cost":[],"device_type":"DEVICE_TYPE_INVALID"}
 })";
 
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
   HloInstruction* root = module->entry_computation()->root_instruction();
-  ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+  TF_ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
                        backend_.GetSupportedConfigs(*root));
   for (const auto& config : configs) {
     if (config->has_triton() &&
@@ -808,7 +866,7 @@ ENTRY entry_computation {
 }
 
 TEST_P(TritonBackendTest, CostModelOptions_Top) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
 
   (*debug_options_
@@ -824,7 +882,7 @@ TEST_P(TritonBackendTest, CostModelOptions_Top) {
 }
 
 TEST_P(TritonBackendTest, CostModelOptions_TopFromDefault) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
 
   (*debug_options_
@@ -843,7 +901,7 @@ TEST_P(TritonBackendTest, CostModelOptions_TopFromDefault) {
 }
 
 TEST_P(TritonBackendTest, CostModelOptions_Mixin) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
 
   absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>> default_configs =
@@ -865,7 +923,7 @@ TEST_P(TritonBackendTest, CostModelOptions_Mixin) {
 }
 
 TEST_P(TritonBackendTest, CostModelOptions_Filter) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
 
   absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>> default_configs =
@@ -886,7 +944,7 @@ TEST_P(TritonBackendTest, CostModelOptions_Filter) {
 }
 
 TEST_P(TritonBackendTest, CostModelOptions_Combination) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHlo));
 
   (*debug_options_

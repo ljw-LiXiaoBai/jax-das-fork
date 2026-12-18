@@ -650,6 +650,50 @@ Decision RegularRowGemmMeasurementAgreement(double original_ns,
                    "Gain does not exceed execution-mode variation");
 }
 
+namespace {
+
+std::unique_ptr<HloModule> IsolateRowGemm(
+    const HloInstruction* instruction,
+    const absl::flat_hash_set<const HloInstruction*>& selected) {
+  HloModuleConfig isolated_config;
+  isolated_config.set_debug_options(
+      instruction->GetModule()->config().debug_options());
+  auto original =
+      std::make_unique<HloModule>("regular_row_gemm_cost", isolated_config);
+  HloCloneContext context(original.get());
+  HloComputation::Builder builder("entry");
+  absl::flat_hash_map<const HloInstruction*, HloInstruction*> cloned;
+  int64_t parameter = 0;
+  std::function<HloInstruction*(const HloInstruction*)> clone =
+      [&](const HloInstruction* value) -> HloInstruction* {
+    auto found = cloned.find(value);
+    if (found != cloned.end()) return found->second;
+    HloInstruction* copy;
+    if (selected.contains(value)) {
+      std::vector<HloInstruction*> operands;
+      for (const HloInstruction* operand : value->operands())
+        operands.push_back(clone(operand));
+      copy = builder.AddInstruction(
+          value->CloneWithNewOperands(value->shape(), operands, &context));
+    } else {
+      copy = builder.AddInstruction(HloInstruction::CreateParameter(
+          parameter++, value->shape(), value->name()));
+    }
+    cloned[value] = copy;
+    return copy;
+  };
+  auto* root = clone(instruction);
+  if (root->shape().IsTuple()) {
+    root = builder.AddInstruction(HloInstruction::CreateGetTupleElement(root, 0));
+  }
+  original->AddEntryComputation(builder.Build(root));
+  *original->mutable_entry_computation_layout() =
+      original->compute_computation_layout();
+  return original;
+}
+
+}  // namespace
+
 absl::StatusOr<bool> SelectRegularRowGemm(
     HloInstruction* instruction,
     const std::function<absl::Status(HloInstruction*)>& tune_candidate,
@@ -695,38 +739,7 @@ absl::StatusOr<bool> SelectRegularRowGemm(
       return false;
     }
   }
-  HloModuleConfig isolated_config;
-  isolated_config.set_debug_options(
-      instruction->GetModule()->config().debug_options());
-  auto original =
-      std::make_unique<HloModule>("regular_row_gemm_cost", isolated_config);
-  HloCloneContext context(original.get());
-  HloComputation::Builder builder("entry");
-  absl::flat_hash_map<const HloInstruction*, HloInstruction*> cloned;
-  int64_t parameter = 0;
-  std::function<HloInstruction*(const HloInstruction*)> clone =
-      [&](const HloInstruction* value) -> HloInstruction* {
-    auto found = cloned.find(value);
-    if (found != cloned.end()) return found->second;
-    HloInstruction* copy;
-    if (selected.contains(value)) {
-      std::vector<HloInstruction*> operands;
-      for (const HloInstruction* operand : value->operands())
-        operands.push_back(clone(operand));
-      copy = builder.AddInstruction(
-          value->CloneWithNewOperands(value->shape(), operands, &context));
-    } else {
-      copy = builder.AddInstruction(HloInstruction::CreateParameter(
-          parameter++, value->shape(), value->name()));
-    }
-    cloned[value] = copy;
-    return copy;
-  };
-  auto* root = builder.AddInstruction(
-      HloInstruction::CreateGetTupleElement(clone(instruction), 0));
-  original->AddEntryComputation(builder.Build(root));
-  *original->mutable_entry_computation_layout() =
-      original->compute_computation_layout();
+  auto original = IsolateRowGemm(instruction, selected);
   std::unique_ptr<HloModule> candidate = original->Clone("row_reuse_candidate");
   HloInstruction* call =
       candidate->entry_computation()->root_instruction()->mutable_operand(0);
@@ -762,14 +775,189 @@ absl::StatusOr<bool> SelectRegularRowGemm(
 
 namespace {
 
+// Compute each input row once on Triton and recreate row order and scale inside the sole loop consumer without reordering additions.
+absl::StatusOr<HloInstruction*> CompactTritonRows(HloInstruction* gemm) {
+  auto* loop = Cast<HloFusionInstruction>(gemm->users().front());
+  auto* parent = gemm->parent();
+  const HloInstruction* root = gemm->fused_expression_root();
+  const bool scaled = root->opcode() == HloOpcode::kMultiply;
+  const HloInstruction* dot = scaled ? root->operand(0) : root;
+  const auto* broadcast = dot->operand(0)->operand(0);
+  auto argument = [&](const HloInstruction* parameter) {
+    return gemm->mutable_operand(parameter->parameter_number());
+  };
+  auto* x = argument(broadcast->operand(0));
+  auto* w = argument(dot->operand(1));
+  HloComputation::Builder body("compact_projection");
+  auto* lhs =
+      body.AddInstruction(HloInstruction::CreateParameter(0, x->shape(), "x"));
+  auto* rhs =
+      body.AddInstruction(HloInstruction::CreateParameter(1, w->shape(), "w"));
+  const Shape& shape = loop->shape();
+  auto* projection =
+      body.AddInstruction(dot->CloneWithNewOperands(shape, {lhs, rhs}));
+  auto* compact = parent->AddInstruction(HloInstruction::CreateFusion(
+      shape, HloInstruction::FusionKind::kCustom, {x, w},
+      gemm->GetModule()->AddEmbeddedComputation(body.Build(projection))));
+  gemm->SetupDerivedInstruction(compact);
+  compact->set_raw_backend_config_string(gemm->raw_backend_config_string());
+  Shape repeated = ShapeUtil::MakeShape(
+      F32, {shape.dimensions(0), broadcast->shape().dimensions(1),
+            shape.dimensions(1)});
+  auto* rows = parent->AddInstruction(
+      HloInstruction::CreateBroadcast(repeated, compact, {0, 2}));
+  auto* view = parent->AddInstruction(
+      HloInstruction::CreateBitcast(gemm->shape(), rows));
+  std::vector<HloInstruction*> to_fuse;
+  if (scaled) {
+    const auto* scale = root->operand(1);
+    auto* weights = parent->AddInstruction(scale->CloneWithNewOperands(
+        scale->shape(), {argument(scale->operand(0))}));
+    to_fuse.push_back(parent->AddInstruction(
+        root->CloneWithNewOperands(root->shape(), {view, weights})));
+    to_fuse.push_back(weights);
+  }
+  to_fuse.push_back(view);
+  to_fuse.push_back(rows);
+  ABSL_RETURN_IF_ERROR(parent->ReplaceInstruction(gemm, to_fuse.front()));
+  for (auto* value : to_fuse) {
+    loop->FuseInstruction(value);
+    ABSL_RETURN_IF_ERROR(parent->RemoveInstruction(value));
+  }
+  return compact;
+}
+
+bool CanCompactTritonRows(const HloInstruction* gemm, int64_t block_m) {
+  const auto dense = [](const HloInstruction* value, int rank) {
+    const Shape& shape = value->shape();
+    return shape.IsArray() && shape.element_type() == F32 &&
+           !shape.is_dynamic() && shape.dimensions().size() == rank &&
+           shape.has_layout() &&
+           LayoutUtil::IsMonotonicWithDim0Major(shape.layout()) &&
+           shape.layout().tiles().empty() && shape.layout().memory_space() == 0;
+  };
+  if (gemm->user_count() != 1 || gemm->IsRoot() || !dense(gemm, 2))
+    return false;
+  const auto* loop = gemm->users().front();
+  if (!loop->IsLoopFusion() || !dense(loop, 2) ||
+      absl::c_count(loop->operands(), gemm) != 1)
+    return false;
+  for (const HloInstruction* op : {gemm, loop}) {
+    if (op->has_sharding() || op->HasSideEffect() ||
+        !op->control_predecessors().empty() ||
+        !op->control_successors().empty() ||
+        !op->output_operand_aliasing().empty())
+      return false;
+  }
+
+  const auto* dot = gemm->fused_expression_root();
+  if (dot->opcode() == HloOpcode::kMultiply) {
+    const auto* gate = dot->operand(1);
+    if (gate->opcode() != HloOpcode::kBroadcast ||
+        gate->dimensions().size() != 1 || gate->dimensions(0) != 0 ||
+        gate->operand(0)->opcode() != HloOpcode::kParameter ||
+        !dense(gate->operand(0), 1))
+      return false;
+    dot = dot->operand(0);
+  }
+  if (dot->opcode() != HloOpcode::kDot || dot->operand_count() != 2 ||
+      dot->operand(0)->opcode() != HloOpcode::kBitcast ||
+      dot->operand(1)->opcode() != HloOpcode::kParameter || !dense(dot, 2) ||
+      !dense(dot->operand(0), 2) || !dense(dot->operand(1), 2))
+    return false;
+  const auto& dims = dot->dot_dimension_numbers();
+  const auto& precision = dot->precision_config();
+  if (dims.lhs_batch_dimensions_size() != 0 ||
+      dims.rhs_batch_dimensions_size() != 0 ||
+      dims.lhs_contracting_dimensions_size() != 1 ||
+      dims.lhs_contracting_dimensions(0) != 1 ||
+      dims.rhs_contracting_dimensions_size() != 1 ||
+      dims.rhs_contracting_dimensions(0) != 0 ||
+      precision.algorithm() != PrecisionConfig::ALG_UNSET ||
+      absl::c_any_of(precision.operand_precision(),
+                     [](int p) { return p != PrecisionConfig::DEFAULT; }))
+    return false;
+  const auto* rows = dot->operand(0)->operand(0);
+  if (rows->opcode() != HloOpcode::kBroadcast || !dense(rows, 3) ||
+      rows->dimensions().size() != 2 || rows->dimensions(0) != 0 ||
+      rows->dimensions(1) != 2 ||
+      rows->operand(0)->opcode() != HloOpcode::kParameter ||
+      !dense(rows->operand(0), 2))
+    return false;
+  const int64_t m = rows->shape().dimensions(0);
+  return block_m > 0 && m >= block_m && rows->shape().dimensions(1) > 1 &&
+         rows->shape().dimensions(2) > 0 && dot->shape().dimensions(1) > 0 &&
+         rows->shape().dimensions(2) ==
+             dot->operand(0)->shape().dimensions(1) &&
+         loop->shape().dimensions(0) == m &&
+         loop->shape().dimensions(1) == dot->shape().dimensions(1);
+}
+
+}  // namespace
+
+absl::StatusOr<bool> SelectRepeatedTritonGemm(
+    HloInstruction* gemm,
+    const std::function<absl::Status(HloInstruction*)>& tune_candidate,
+    const RegularRowGemmEvaluator& evaluate) {
+  if (!tune_candidate || !evaluate || gemm->opcode() != HloOpcode::kFusion ||
+      gemm->fusion_kind() != HloInstruction::FusionKind::kCustom)
+    return false;
+  ABSL_ASSIGN_OR_RETURN(auto backend, gemm->backend_config<GpuBackendConfig>());
+  const auto& fusion = backend.fusion_backend_config();
+  if (fusion.kind() != kTritonGemmFusionKind ||
+      !fusion.has_triton_gemm_config() ||
+      fusion.triton_gemm_config().split_k() > 1 ||
+      !CanCompactTritonRows(gemm, fusion.triton_gemm_config().block_m()))
+    return false;
+
+  auto* loop = gemm->users().front();
+  auto original = IsolateRowGemm(loop, {gemm, loop});
+  auto candidate = original->Clone("compact_triton_rows");
+  auto* cloned_loop = candidate->entry_computation()->root_instruction();
+  auto compact_or = CompactTritonRows(
+      cloned_loop->mutable_operand(loop->operand_index(gemm)));
+  if (!compact_or.ok()) return false;
+  auto* compact = *compact_or;
+  const int64_t position = cloned_loop->operand_index(compact);
+  // Tune the compact fusion independently because tiles tuned for repeated rows can be slower for distinct rows.
+  backend.mutable_fusion_backend_config()->clear_triton_gemm_config();
+  ABSL_RETURN_IF_ERROR(compact->set_backend_config(backend));
+  auto status = tune_candidate(compact);
+  if (!status.ok() || cloned_loop->operand(position) != compact ||
+      !compact->IsCustomFusion())
+    return false;
+  ABSL_ASSIGN_OR_RETURN(auto winner,
+                        compact->backend_config<GpuBackendConfig>());
+  const auto& config = winner.fusion_backend_config();
+  if (config.kind() != kTritonGemmFusionKind ||
+      !config.has_triton_gemm_config() ||
+      config.triton_gemm_config().split_k() > 1 ||
+      compact->fused_expression_root()->opcode() != HloOpcode::kDot ||
+      !ShapeUtil::Equal(compact->shape(), loop->shape()))
+    return false;
+  auto decision = evaluate(*original, *candidate);
+  if (!decision.ok() || decision->IsForbidden()) {
+    VLOG(1) << "Retained repeated Triton GEMM: "
+            << (decision.ok() ? decision->Explain()
+                              : std::string(decision.status().message()));
+    return false;
+  }
+  ABSL_ASSIGN_OR_RETURN(auto* applied, CompactTritonRows(gemm));
+  ABSL_RETURN_IF_ERROR(applied->set_backend_config(winner));
+  return true;
+}
+
+namespace {
+
 class RegularRowGemmProfiler {
  public:
   RegularRowGemmProfiler(std::unique_ptr<Compiler> compiler,
                          std::unique_ptr<GpuProfiler> profiler,
                          se::StreamExecutor* executor,
                          se::DeviceAddressAllocator* allocator,
-                         DebugOptions options)
-      : compiler_(std::move(compiler)),
+                         mlir::MLIRContext* mlir_context, DebugOptions options)
+      : mlir_context_(mlir_context),
+        compiler_(std::move(compiler)),
         profiler_(std::move(profiler)),
         executor_(executor),
         allocator_(allocator),
@@ -822,10 +1010,31 @@ class RegularRowGemmProfiler {
     TF_RET_CHECK(reference.output_buffer.has_value());
     TF_RET_CHECK(checked.output_buffer.has_value());
     ABSL_RETURN_IF_ERROR(profiler->CheckInputBuffers(*inputs));
-    absl::Status accuracy = profiler->CheckOutputBuffer(
-        *checked.output_buffer, *reference.output_buffer,
-        8.0f * std::numeric_limits<float>::epsilon());
-    if (!accuracy.ok()) return Decision::Forbid("Whole-graph output differs");
+    if (original.entry_computation()->root_instruction()->IsLoopFusion()) {
+      // Compare every output byte, including signed zeros, before timing because Triton compaction can move multiplies across kernels.
+      const auto& lhs = reference.output_buffer->root_buffer();
+      const auto& rhs = checked.output_buffer->root_buffer();
+      const int64_t bytes = ShapeUtil::ByteSizeOf(
+          original.entry_computation()->root_instruction()->shape());
+      if (bytes <= 0 || lhs.size() < bytes || rhs.size() < bytes)
+        return Decision::Forbid("Unexpected Triton output size");
+      const int64_t chunk = std::min<int64_t>(bytes, 4 * 1024 * 1024);
+      std::vector<char> a(chunk), b(chunk);
+      for (int64_t offset = 0; offset < bytes; offset += chunk) {
+        const int64_t count = std::min(chunk, bytes - offset);
+        ABSL_RETURN_IF_ERROR(executor_->SynchronousMemcpyD2H(
+            lhs.GetByteSlice(offset, count), count, a.data()));
+        ABSL_RETURN_IF_ERROR(executor_->SynchronousMemcpyD2H(
+            rhs.GetByteSlice(offset, count), count, b.data()));
+        if (!std::equal(a.begin(), a.begin() + count, b.begin()))
+          return Decision::Forbid("Triton output differs bitwise");
+      }
+    } else {
+      absl::Status accuracy = profiler->CheckOutputBuffer(
+          *checked.output_buffer, *reference.output_buffer,
+          8.0f * std::numeric_limits<float>::epsilon());
+      if (!accuracy.ok()) return Decision::Forbid("Whole-graph output differs");
+    }
     // Release output allocations before measuring both candidates repeatedly.
     reference.output_buffer.reset();
     checked.output_buffer.reset();
@@ -884,6 +1093,13 @@ class RegularRowGemmProfiler {
     ABSL_RETURN_IF_ERROR(FusionWrapper(executor_->GetDeviceDescription())
                              .Run(isolated.get())
                              .status());
+    // RunBackend bypasses the normal post-assignment Triton lowering.
+    if (module.entry_computation()->root_instruction()->IsLoopFusion()) {
+      ABSL_RETURN_IF_ERROR(
+          ConvertTritonGemmConfig(executor_->GetDeviceDescription(), mlir_context_)
+              .Run(isolated.get())
+              .status());
+    }
     if (repetitions > 1) {
       HloComputation* entry = isolated->entry_computation();
       const auto instructions = entry->MakeInstructionPostOrder();
@@ -919,6 +1135,7 @@ class RegularRowGemmProfiler {
                                  compile_options);
   }
 
+  mlir::MLIRContext* mlir_context_;
   std::unique_ptr<Compiler> compiler_;
   std::unique_ptr<GpuProfiler> profiler_;
   se::StreamExecutor* executor_;
@@ -1075,7 +1292,7 @@ absl::StatusOr<std::unique_ptr<ConfigAssignerPass>> ConfigAssignerPass::Create(
     if (profiler != nullptr) {
       auto evaluator = std::make_shared<RegularRowGemmProfiler>(
           std::move(compiler), std::move(profiler), stream_executor, allocator,
-          debug_options);
+          mlir_context, debug_options);
       row_gemm_evaluator = [evaluator](const HloModule& original,
                                        const HloModule& candidate) {
         return evaluator->Evaluate(original, candidate);
@@ -1109,6 +1326,7 @@ absl::StatusOr<bool> ConfigAssignerPass::RunImpl(
   if (row_fusion_assigner_ != nullptr) {
     for (HloComputation* computation : module->MakeNonfusionComputations(
              execution_threads)) {
+      std::vector<HloInstruction*> repeated;
       for (HloInstruction* instruction : computation->MakeInstructionPostOrder()) {
         ABSL_ASSIGN_OR_RETURN(bool changed,
             FuseRegularRowsInSelectedTritonGemm(instruction, gpu_version_));
@@ -1118,6 +1336,18 @@ absl::StatusOr<bool> ConfigAssignerPass::RunImpl(
         backend.mutable_fusion_backend_config()->clear_triton_gemm_config();
         ABSL_RETURN_IF_ERROR(instruction->set_backend_config(backend));
         ABSL_RETURN_IF_ERROR(row_fusion_assigner_->AssignConfig(instruction));
+        if (row_gemm_evaluator_) repeated.push_back(instruction);
+      }
+      // The candidate changes the consumer. Finish the original walk first.
+      for (HloInstruction* gemm : repeated) {
+        ABSL_RETURN_IF_ERROR(
+            SelectRepeatedTritonGemm(
+                gemm,
+                [this](HloInstruction* candidate) {
+                  return row_fusion_assigner_->AssignConfig(candidate);
+                },
+                row_gemm_evaluator_)
+                .status());
       }
     }
   }
@@ -1145,16 +1375,8 @@ absl::StatusOr<bool> ConfigAssignerPass::RunImpl(
         ABSL_RETURN_IF_ERROR(instruction->set_backend_config(backend));
         ABSL_RETURN_IF_ERROR(
             library_check_assigner_->AssignConfig(instruction));
-        if (row_gemm_evaluator_) {
-          ABSL_RETURN_IF_ERROR(
-              SelectRegularRowGemm(
-                  instruction,
-                  [this](HloInstruction* candidate) {
-                    return library_check_assigner_->AssignConfig(candidate);
-                  },
-                  row_gemm_evaluator_)
-                  .status());
-        }
+        // Library compaction is excluded from this acceptance candidate.
+
       }
     }
   }

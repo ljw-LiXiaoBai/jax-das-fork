@@ -91,6 +91,11 @@ Decision RegularRowGemmMeasurementAgreement(double original_ns,
                                             double candidate_ns,
                                             double captured_original_ns,
                                             double captured_candidate_ns);
+// Evaluate the selected FP32 Triton projection with its loop user, committing only a measured winner without split-K.
+absl::StatusOr<bool> SelectRepeatedTritonGemm(
+    HloInstruction* gemm,
+    const std::function<absl::Status(HloInstruction*)>& tune_candidate,
+    const RegularRowGemmEvaluator& evaluate);
 absl::StatusOr<bool> SelectRegularRowGemm(
     HloInstruction* instruction,
     const std::function<absl::Status(HloInstruction*)>& tune_candidate,
