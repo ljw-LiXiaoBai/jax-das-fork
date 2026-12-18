@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2018 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -92,15 +96,20 @@ void DestroyEvent(StreamExecutor *executor, hipEvent_t event) {
 
 Event::Status RocmEvent::PollForStatus() {
   std::unique_ptr<ActivateContext> activated = executor_->Activate();
-  hipError_t res = hipEventQuery(handle_);
-
-  if (res == hipSuccess) {
-    return Event::Status::kComplete;
-  } else if (res == hipErrorNotReady) {
-    return Event::Status::kPending;
+  absl::StatusOr<bool> complete = QueryCompletion();
+  if (!complete.ok()) {
+    return Event::Status::kError;
   }
+  return *complete ? Event::Status::kComplete : Event::Status::kPending;
+}
 
-  return Event::Status::kError;
+absl::StatusOr<bool> RocmEvent::QueryCompletion() {
+  const hipError_t status = hipEventQuery(handle_);
+  if (status == hipErrorNotReady) {
+    return false;
+  }
+  ABSL_RETURN_IF_ERROR(ToStatus(status, "could not query ROCm event"));
+  return true;
 }
 
 absl::Status RocmEvent::WaitForEventOnExternalStream(std::intptr_t stream) {

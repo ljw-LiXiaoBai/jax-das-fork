@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -94,6 +98,9 @@ class BufferSequencingEvent : tsl::AsyncPayload::KeepOnError {
   // Do not call directly, use: PjRtStreamExecutorClient::AllocateAndRecordEvent
   // or PjRtStreamExecutorClient::ThenRecordEvent.
   void SetSequencingEvent(EventPool::Handle event, se::Stream* stream);
+
+  // Keep the recorded event valid for existing dependencies, but discard it when the final owner releases it after a backend error.
+  void DisableEventReuse() { event_->event.DisableReuse(); }
 
   // Adds synchronization events to 'stream' that wait for this event to be
   // defined on 'stream'. Does nothing if the event is already known to have

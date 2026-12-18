@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2019 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -21,6 +25,7 @@ limitations under the License.
 #include <stack>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "xla/pjrt/async_work_runner.h"
@@ -57,6 +62,8 @@ class EventPool {
     se::Event* event() const { return event_.get(); }
     uint64_t sequence_number() const { return sequence_number_; }
 
+    void DisableReuse() { pool_ = nullptr; }
+
    private:
     friend class EventPool;
     Handle(EventPool* pool, std::unique_ptr<se::Event> event)
@@ -64,7 +71,7 @@ class EventPool {
 
     EventPool* pool_ = nullptr;
     std::unique_ptr<se::Event> event_;
-    uint64_t sequence_number_;
+    uint64_t sequence_number_ = 0;
   };
 
   // Initializes a new EventPool. If `allow_reuse` is true, then events will be
@@ -89,7 +96,7 @@ class EventPool {
   // sometimes helpful if we want to avoid failures by preallocating events.
   absl::StatusOr<Handle> AllocateEvent(AsyncWorkRunner* async_work_runner,
                                        se::StreamExecutor* executor);
-  void ThenRecordEvent(se::Stream* stream, EventPool::Handle& handle);
+  absl::Status ThenRecordEvent(se::Stream* stream, Handle& handle);
 
  private:
   const bool allow_reuse_;

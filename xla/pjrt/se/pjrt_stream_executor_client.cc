@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2017 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -194,17 +198,11 @@ static bool IsMemorySpaceKind(const PjRtMemorySpace* memory_space) {
 void PjRtStreamExecutorRawClient::ThenRecordEvent(
     BufferSequencingEventRef event, LocalDeviceState* local_device,
     EventPool::Handle device_event, se::Stream* stream) {
-  local_device->event_pool().ThenRecordEvent(stream, device_event);
-  event->SetSequencingEvent(std::move(device_event), stream);
-  auto status = local_device->ThenExecuteCallback(
-      stream, [event]() { event.SetStateConcrete(); },
-      [event](absl::Status status) {
-        event.SetError(event->AppendErrorContext(status));
-      },
-      "RecordEvent");
-  if (!status.ok()) {
-    event.SetError(event->AppendErrorContext(status));
-  }
+  // RecordEventAndNotify also publishes its synchronous failures to the event.
+  local_device
+      ->RecordEventAndNotify(std::move(event), stream, std::move(device_event),
+                             "RecordEvent")
+      .IgnoreError();
 }
 
 absl::Status PjRtStreamExecutorRawClient::AllocateAndRecordEvent(

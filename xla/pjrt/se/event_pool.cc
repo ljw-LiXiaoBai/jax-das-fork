@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2019 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,6 +22,7 @@ limitations under the License.
 #include <memory>
 #include <utility>
 
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
@@ -61,17 +66,22 @@ absl::StatusOr<EventPool::Handle> EventPool::AllocateEvent(
   return EventPool::Handle(pool, std::move(event));
 }
 
-void EventPool::ThenRecordEvent(se::Stream* stream, EventPool::Handle& handle) {
+absl::Status EventPool::ThenRecordEvent(se::Stream* stream, Handle& handle) {
   absl::MutexLock lock(mu_sequence_number_);
-  stream->RecordEvent(handle.event_.get()).IgnoreError();
+  absl::Status status = stream->RecordEvent(handle.event());
+  if (!status.ok()) {
+    handle.DisableReuse();
+    return status;
+  }
   handle.sequence_number_ = next_sequence_number_++;
+  return absl::OkStatus();
 }
 
 absl::StatusOr<EventPool::Handle> EventPool::ThenAllocateAndRecordEvent(
     AsyncWorkRunner* async_work_runner, se::Stream* stream) {
   ABSL_ASSIGN_OR_RETURN(EventPool::Handle handle,
                    AllocateEvent(async_work_runner, stream->parent()));
-  ThenRecordEvent(stream, handle);
+  ABSL_RETURN_IF_ERROR(ThenRecordEvent(stream, handle));
   return handle;
 }
 

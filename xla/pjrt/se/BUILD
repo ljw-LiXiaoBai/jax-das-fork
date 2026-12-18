@@ -1,3 +1,5 @@
+# Modified by Hygon Information Technology Co., Ltd., 2026.
+
 load("//xla:xla.default.bzl", "xla_cc_test")
 load("//xla/tsl:tsl.bzl", "internal_visibility")
 load(
@@ -25,6 +27,7 @@ cc_library(
         "//xla/stream_executor:stream_executor_h",
         "//xla/tsl/platform:statusor",
         "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/synchronization",
@@ -67,6 +70,8 @@ cc_library(
     srcs = [
         "buffer_sequencing_event.cc",
         "local_device_state.cc",
+        "rocm_completion_poller.cc",
+        "rocm_completion_poller.h",
     ],
     hdrs = [
         "buffer_sequencing_event.h",
@@ -81,11 +86,13 @@ cc_library(
         "//xla/pjrt:pjrt_common",
         "//xla/pjrt:semaphore",
         "//xla/pjrt:worker_thread",
+        "//xla/stream_executor:activate_context",
         "//xla/stream_executor:device_address",
         "//xla/stream_executor:event",
         "//xla/stream_executor:platform",
         "//xla/stream_executor:stream",
         "//xla/stream_executor:stream_executor_h",
+        "//xla/stream_executor/rocm:rocm_platform_id",
         "//xla/stream_executor/sycl:sycl_platform_id",
         "//xla/tsl/concurrency:async_value",
         "//xla/tsl/platform:env",
@@ -318,6 +325,31 @@ cc_library(
         "@tsl//tsl/profiler/lib:traceme",
     ],
     alwayslink = 1,
+)
+
+xla_cc_test(
+    name = "local_device_state_test",
+    srcs = ["local_device_state_test.cc"],
+    deps = [
+        ":local_device_state",
+        "//xla/pjrt:semaphore",
+        "//xla/stream_executor:activate_context",
+        "//xla/stream_executor:event",
+        "//xla/stream_executor:mock_stream",
+        "//xla/stream_executor:mock_stream_executor",
+        "//xla/stream_executor:platform",
+        "//xla/stream_executor:stream",
+        "//xla/stream_executor/rocm:rocm_platform_id",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/functional:any_invocable",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:cord",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest_main",
+    ],
 )
 
 xla_cc_test(

@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2015 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,6 +23,7 @@ limitations under the License.
 #include <cstdint>
 
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 
 namespace stream_executor {
 
@@ -44,6 +49,11 @@ class Event {
 
   // Returns the current Status for the event.
   virtual Status PollForStatus() { return Status::kError; }
+
+  // Returns true when complete and false when pending, preserving backend errors.
+  virtual absl::StatusOr<bool> QueryCompletion() {
+    return absl::UnimplementedError("Completion query is not supported.");
+  }
 
   // Blocks `stream` on this event. `stream` is a raw platform-specific
   // stream (e.g. GpuStreamHandle).

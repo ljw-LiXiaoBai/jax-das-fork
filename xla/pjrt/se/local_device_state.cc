@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2019 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,7 +21,9 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -29,16 +35,21 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status_macros.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "tsl/profiler/lib/traceme.h"
 #include "xla/client/local_client.h"
 #include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/se/buffer_sequencing_event.h"
+#include "xla/pjrt/se/rocm_completion_poller.h"
 #include "xla/pjrt/worker_thread.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/event.h"
 #include "xla/stream_executor/platform.h"
+#include "xla/stream_executor/rocm/rocm_platform_id.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/sycl/sycl_platform_id.h"
 #include "xla/tsl/platform/env.h"
@@ -48,9 +59,67 @@ limitations under the License.
 #include "xla/tsl/protobuf/error_codes.pb.h"
 #include "xla/tsl/util/env_var.h"
 #include "xla/util.h"
-#include "tsl/profiler/lib/traceme.h"
 
 namespace xla {
+// Driver callbacks can outlive a failed ROCm synchronization.
+class LocalDeviceState::RocmCallbackDispatch
+    : public std::enable_shared_from_this<RocmCallbackDispatch> {
+ public:
+  explicit RocmCallbackDispatch(WorkerThread* worker) : worker_(worker) {}
+
+  void Schedule(CompletionCleanup callback) {
+    std::lock_guard lock(mu_);
+    if (worker_) {
+      worker_->Schedule(std::move(callback));
+    } else {
+      // A late driver callback can hold a staging buffer or an event whose reuse pool has been destroyed.
+      QuarantineRocmCompletion(std::move(callback));
+    }
+  }
+
+  void TrackFallback(const BufferSequencingEventRef& event) {
+    const uint64_t sequence = event->sequence_number();
+    {
+      std::lock_guard lock(mu_);
+      pending_.emplace(sequence, event);
+    }
+    event.AndThen([dispatch = weak_from_this(), sequence] {
+      if (auto owner = dispatch.lock()) {
+        std::lock_guard lock(owner->mu_);
+        owner->pending_.erase(sequence);
+      }
+    });
+  }
+
+  void Detach(const absl::Status& status) {
+    std::lock_guard lock(mu_);
+    if (!status.ok() && !pending_.empty()) {
+      // Publish errors after dispatched callbacks to avoid concurrent completion of the same event.
+      worker_->Schedule([this, status] { FailPending(status); });
+    }
+    worker_ = nullptr;
+  }
+
+ private:
+  void FailPending(const absl::Status& status) {
+    std::map<uint64_t, BufferSequencingEventRef> pending;
+    {
+      std::lock_guard lock(mu_);
+      pending.swap(pending_);
+    }
+    // Drain the same stream in record order; already-run callbacks may await earlier events.
+    for (const auto& [sequence, event] : pending) {
+      if (!event.IsAvailable()) {
+        event->DisableEventReuse();
+        PublishCompletion(event, nullptr, status);
+      }
+    }
+  }
+
+  std::mutex mu_;
+  WorkerThread* worker_;
+  std::map<uint64_t, BufferSequencingEventRef> pending_;
+};
 
 LocalDeviceState::LocalDeviceState(se::StreamExecutor* executor,
                                    LocalClient* client,
@@ -60,7 +129,8 @@ LocalDeviceState::LocalDeviceState(se::StreamExecutor* executor,
                                    bool use_callback_stream, int device_ordinal,
                                    std::optional<StreamOptions> stream_options,
                                    bool schedule_async)
-    : allocation_model_(allocation_model),
+    : is_rocm_(executor->GetPlatform()->id() == se::rocm::kROCmPlatformId),
+      allocation_model_(allocation_model),
       event_pool_(allow_event_reuse),
       executor_(executor),
       client_(client) {
@@ -155,42 +225,52 @@ LocalDeviceState::LocalDeviceState(se::StreamExecutor* executor,
       tsl::Env::Default(), thread_options, "py_xla_callback");
   cleanup_thread_ = std::make_unique<WorkerThread>(
       tsl::Env::Default(), thread_options, "py_xla_cleanup");
+  if (is_rocm_) {
+    rocm_callback_dispatch_ =
+        std::make_shared<RocmCallbackDispatch>(callback_thread_.get());
+    std::string mode;
+    const absl::Status mode_status =
+        tsl::ReadStringFromEnvVar("XLA_ROCM_COMPLETION_MODE", "p1", &mode);
+    const bool p1 = mode_status.ok() && absl::EqualsIgnoreCase(mode, "p1");
+    reuse_definition_event_ =
+        p1 || (mode_status.ok() && absl::EqualsIgnoreCase(mode, "p0"));
+    if (p1) {
+      completion_poller_ = std::make_unique<RocmEventCompletionPoller>(
+          executor_, callback_thread_.get(), thread_options);
+    }
+    if (!reuse_definition_event_ &&
+        (!mode_status.ok() || !absl::EqualsIgnoreCase(mode, "legacy"))) {
+      LOG(WARNING) << "Invalid XLA_ROCM_COMPLETION_MODE, using legacy: "
+                   << mode;
+    }
+  }
 }
 
 LocalDeviceState::~LocalDeviceState() {
   absl::Status status = SynchronizeAllActivity();
+  execute_thread_.reset();
+  async_dispatch_thread_.reset();
+  const auto stop_workers = [this] {
+    callback_thread_.reset();
+    cleanup_thread_.reset();
+  };
+  // A scheduling thread could have submitted work during the first sync.
+  if (is_rocm_) {
+    const absl::Status drained = SynchronizeAllActivity();
+    status.Update(drained);
+    if (completion_poller_) {
+      completion_poller_->Stop(drained);
+      completion_poller_.reset();
+    }
+    rocm_callback_dispatch_->Detach(drained);
+    stop_workers();
+  } else {
+    callback_thread_->Drain();
+  }
   if (!status.ok()) {
     LOG(ERROR) << "Error when closing device: " << status;
   }
 
-  // 1. Join scheduling threads first to prevent any new work from being
-  // enqueued.
-  execute_thread_.reset();
-  async_dispatch_thread_.reset();
-
-  // 2. Clear streams and stream pools to trigger all pending
-  // callbacks/finalizations.
-  // Drain the callback thread before touching compute_events_.
-  //
-  // After SynchronizeAllActivity() above, all GPU host-callbacks registered
-  // via hipLaunchHostFunc / ThenExecuteCallback have been *invoked*, which
-  // means every callback_thread_->Schedule() call they contain has already
-  // been issued.  Those closures (e.g. the AndThen that calls
-  // compute_events_.pop_front()) may still be sitting in the queue or
-  // actively executing.
-  //
-  // Because compute_events_ is declared *after* callback_thread_ in the
-  // class, C++ destroys it *before* callback_thread_'s destructor joins the
-  // worker thread — creating a window where pop_front() runs on an
-  // already-destroyed deque (undefined behaviour / use-after-free).
-  //
-  // Draining the thread here closes that window: every closure enqueued
-  // before this point completes before we touch compute_events_.
-  callback_thread_->Drain();
-
-  // Explicitly delete all the streams and events to ensure that their callbacks
-  // are executed before the destruction of the LocalDeviceState and its
-  // callback threads.
   external_ready_event_streams_.clear();
   fixed_size_pool_usage_streams_.clear();
   device_to_device_streams_.clear();
@@ -208,11 +288,10 @@ LocalDeviceState::~LocalDeviceState() {
   host_to_device_stream_.reset();
   compute_stream_.reset();
 
-  // 3. Join callback/cleanup threads to execute all pending tasks.
-  callback_thread_.reset();
-  cleanup_thread_.reset();
+  if (!is_rocm_) {
+    stop_workers();
+  }
 
-  // 4. Finally, clear compute events.
   compute_events_.clear();
 }
 
@@ -252,6 +331,14 @@ absl::Status LocalDeviceState::ThenMemcpyDeviceToDevice(
 absl::Status LocalDeviceState::ThenExecuteCallback(
     se::Stream* stream, absl::AnyInvocable<void() &&> callback,
     absl::AnyInvocable<void(absl::Status) &&> error_cb, absl::string_view tag) {
+  return ThenExecuteCallbackOnEvent(stream, nullptr, std::move(callback),
+                                    std::move(error_cb), tag);
+}
+
+absl::Status LocalDeviceState::ThenExecuteCallbackOnEvent(
+    se::Stream* stream, se::Event* recorded_event,
+    absl::AnyInvocable<void() &&> callback,
+    absl::AnyInvocable<void(absl::Status) &&> error_cb, absl::string_view tag) {
   tsl::profiler::TraceMe traceme([&] {
     return tag.empty() ? "ThenExecuteCallback"
                        : absl::StrCat("ThenExecuteCallback:", tag);
@@ -273,8 +360,25 @@ absl::Status LocalDeviceState::ThenExecuteCallback(
       callback_exec_stream = it->second.get();
     }
     tsl::profiler::TraceMe traceme_create("LocalDeviceState::WaitFor");
-    ABSL_RETURN_IF_ERROR(callback_exec_stream->WaitFor(stream));
+    ABSL_RETURN_IF_ERROR(recorded_event
+                             ? callback_exec_stream->WaitFor(recorded_event)
+                             : callback_exec_stream->WaitFor(stream));
     stream = callback_exec_stream;
+  }
+  if (is_rocm_) {
+    if (error_cb) {
+      error_cb = [dispatch = rocm_callback_dispatch_,
+                  cb = std::move(error_cb)](absl::Status status) mutable {
+        dispatch->Schedule(
+            [cb = std::move(cb), status]() mutable { std::move(cb)(status); });
+      };
+    }
+    return stream->DoHostCallback(
+        [dispatch = rocm_callback_dispatch_,
+         cb = std::move(callback)]() mutable {
+          dispatch->Schedule(std::move(cb));
+        },
+        std::move(error_cb));
   }
   if (error_cb) {
     error_cb = [cb = std::move(error_cb),
@@ -388,28 +492,87 @@ absl::Status LocalDeviceState::AllocateAndRecordEvent(
     AsyncWorkRunner* async_work_runner, BufferSequencingEventRef event,
     se::Stream* stream, absl::string_view tag,
     absl::AnyInvocable<void() &&> cleanup) {
-  auto status = [&]() {
-    ABSL_ASSIGN_OR_RETURN(
-        EventPool::Handle device_event,
-        event_pool().AllocateEvent(async_work_runner, stream->parent()));
-    event_pool().ThenRecordEvent(stream, device_event);
-    event->SetSequencingEvent(std::move(device_event), stream);
-    return ThenExecuteCallback(
-        stream,
-        [event, cleanup = std::move(cleanup)]() mutable {
-          if (cleanup) {
-            std::move(cleanup)();
-            cleanup = nullptr;
-          }
-          event.SetStateConcrete();
-        },
-        [event](absl::Status status) {
-          event.SetError(event->AppendErrorContext(status));
-        },
-        tag);
-  }();
+  absl::StatusOr<EventPool::Handle> device_event =
+      event_pool().AllocateEvent(async_work_runner, stream->parent());
+  if (device_event.ok()) {
+    return RecordEventAndNotify(std::move(event), stream,
+                                *std::move(device_event), tag,
+                                std::move(cleanup));
+  }
+  if (is_rocm_) {
+    RecoverRocmCompletion(stream, &cleanup);
+  }
+  event->SetDefinedStatus(device_event.status());
+  PublishCompletion(event, std::move(cleanup), device_event.status());
+  return device_event.status();
+}
+
+absl::Status LocalDeviceState::RecordEventAndNotify(
+    BufferSequencingEventRef event, se::Stream* stream,
+    EventPool::Handle device_event, absl::string_view tag,
+    CompletionCleanup cleanup) {
+  std::unique_lock submit_lock(completion_submit_mu_, std::defer_lock);
+  if (reuse_definition_event_) {
+    submit_lock.lock();
+  }
+  absl::Status status = event_pool().ThenRecordEvent(stream, device_event);
   if (!status.ok()) {
-    event.SetError(event->AppendErrorContext(status));
+    if (submit_lock.owns_lock()) {
+      submit_lock.unlock();
+    }
+    if (is_rocm_) {
+      RecoverRocmCompletion(stream, &cleanup);
+    }
+    event->SetDefinedStatus(status);
+    PublishCompletion(event, std::move(cleanup), status);
+    return status;
+  }
+  se::Event* recorded_event = device_event.event();
+  event->SetSequencingEvent(std::move(device_event), stream);
+
+  BufferSequencingEventRef before;
+  if (completion_poller_ &&
+      completion_poller_->TryEnqueue(stream, recorded_event, event, cleanup,
+                                     before)) {
+    return absl::OkStatus();
+  }
+
+  if (is_rocm_) {
+    rocm_callback_dispatch_->TrackFallback(event);
+  }
+  // Retain a copy of the owner and any staging allocation until callback registration succeeds, or until error recovery has synchronized the GPU.
+  std::shared_ptr<CompletionCleanup> retained;
+  if (cleanup) {
+    retained = std::make_shared<CompletionCleanup>(std::move(cleanup));
+  }
+  auto complete = [event, before, retained](absl::Status status) mutable {
+    if (!event.IsAvailable()) {
+      PublishAfter(std::move(before), event,
+                   retained ? std::move(*retained) : CompletionCleanup(),
+                   std::move(status));
+    }
+  };
+  status = ThenExecuteCallbackOnEvent(
+      stream, reuse_definition_event_ ? recorded_event : nullptr,
+      [complete]() mutable { complete(absl::OkStatus()); },
+      is_rocm_ ? absl::AnyInvocable<void(absl::Status) &&>() : complete, tag);
+  if (submit_lock.owns_lock()) {
+    submit_lock.unlock();
+  }
+  if (!status.ok()) {
+    event->DisableEventReuse();
+    if (is_rocm_) {
+      if (retained) {
+        cleanup = std::move(*retained);
+      }
+      RecoverRocmCompletion(stream, &cleanup);
+      if (retained) {
+        *retained = std::move(cleanup);
+      }
+    }
+    // Other backends may also invoke error_cb for a failed registration.
+    callback_thread_->Schedule([complete = std::move(complete),
+                                status]() mutable { complete(status); });
   }
   return status;
 }
@@ -418,6 +581,7 @@ absl::StatusOr<BufferSequencingEventRef>
 LocalDeviceState::GetEventForComputeStreamSyncPoint(
     size_t sync_point, AsyncWorkRunner* async_work_runner,
     bool nullptr_if_past) {
+  absl::MutexLock submit(compute_sync_point_mu_);
   mu_.lock();
   size_t cur_sync_point = next_compute_stream_sync_point_.load();
   if (sync_point < base_compute_event_sequence_id_ + compute_events_.size()) {
@@ -434,14 +598,15 @@ LocalDeviceState::GetEventForComputeStreamSyncPoint(
     return event;
   }
   next_compute_stream_sync_point_.store(cur_sync_point + 1);
+  mu_.unlock();
   auto event = BufferSequencingEvent::Create(async_work_runner);
   auto status =
       AllocateAndRecordEvent(async_work_runner, event, compute_stream(),
                              "GetEventForComputeStreamSyncPoint");
   if (!status.ok()) {
-    mu_.unlock();
     return status;
   }
+  mu_.lock();
   while (!(cur_sync_point - base_compute_event_sequence_id_ <
            compute_events_.size())) {
     // Pad for any failed event allocations.

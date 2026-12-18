@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2017 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,6 +23,7 @@ limitations under the License.
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <stack>
@@ -46,6 +51,8 @@ namespace xla {
 // Class that encapsulates state relating to a device (e.g., a GPU) on which we
 // can perform computation and transfers. LocalDeviceState objects only exist
 // for devices local to this host.
+class RocmEventCompletionPoller;
+
 class LocalDeviceState {
  public:
   // There are three different semantics used by memory allocators on different
@@ -227,6 +234,12 @@ class LocalDeviceState {
       se::Stream* stream, absl::string_view tag = "AllocateAndRecordEvent",
       absl::AnyInvocable<void() &&> cleanup = {});
 
+  absl::Status RecordEventAndNotify(BufferSequencingEventRef event,
+                                    se::Stream* stream,
+                                    EventPool::Handle device_event,
+                                    absl::string_view tag,
+                                    absl::AnyInvocable<void() &&> cleanup = {});
+
   size_t GetNextComputeStreamSyncPoint() {
     return next_compute_stream_sync_point_.load();
   }
@@ -239,7 +252,17 @@ class LocalDeviceState {
       bool nullptr_if_past = false);
 
  private:
+  class RocmCallbackDispatch;
+
+  absl::Status ThenExecuteCallbackOnEvent(
+      se::Stream* stream, se::Event* recorded_event,
+      absl::AnyInvocable<void() &&> callback,
+      absl::AnyInvocable<void(absl::Status) &&> error_cb,
+      absl::string_view tag);
   absl::Status SynchronizeAllActivity();
+
+  const bool is_rocm_;
+  bool reuse_definition_event_ = false;
 
   AllocationModel allocation_model_;
 
@@ -295,6 +318,10 @@ class LocalDeviceState {
   // semaphore during calls to Execute but release it from a callback and if
   // they are the same thread we might deadlock.
   std::unique_ptr<WorkerThread> callback_thread_;
+  std::shared_ptr<RocmCallbackDispatch> rocm_callback_dispatch_;
+  // Keep record and admission ordered for concurrent producers on one stream.
+  std::mutex completion_submit_mu_;
+  std::unique_ptr<RocmEventCompletionPoller> completion_poller_;
 
   // One thread dedicated to cleaning up buffers. Scheduled work on this thread
   // may wait for other threads to schedule writes to buffers.
@@ -303,6 +330,8 @@ class LocalDeviceState {
   bool allow_delete_before_fulfill_ = true;
 
   std::atomic<size_t> next_compute_stream_sync_point_{0};
+  // Serializes the lookup/record on a cache miss.
+  absl::Mutex compute_sync_point_mu_;
   size_t base_compute_event_sequence_id_ ABSL_GUARDED_BY(mu_) = 0;
   std::deque<BufferSequencingEventRef> compute_events_ ABSL_GUARDED_BY(mu_);
 };

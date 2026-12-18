@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -410,10 +414,12 @@ absl::Status RocmStream::DoHostCallbackWithStatus(
           LOG(WARNING) << "Host callback failed: " << s;
         }
       });
-  return ToStatus(
-      hipLaunchHostFunc(stream_handle_, (hipHostFn_t)InternalHostCallback,
-                        callback_ptr),
-      "unable to add host callback");
+  const hipError_t status =
+      hipLaunchHostFunc(stream_handle_, InternalHostCallback, callback_ptr);
+  if (status != hipSuccess) {
+    delete callback_ptr;
+  }
+  return ToStatus(status, "unable to add host callback");
 }
 
 namespace {

@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -161,17 +165,18 @@ PjRtStreamExecutorRawBuffer::CopyRawHostToDeviceAndReturnEvent(
       }
       return absl::OkStatus();
     }();
-    if (status.ok()) {
-      status = client->AllocateAndRecordEvent(
-          device_event, local_device, stream,
-          "PjRtStreamExecutorRawBuffer::CopyRawHostToDevice",
-          [staging_buffer = std::move(staging_buffer)]() mutable {
-            staging_buffer.reset();
-          });
-    }
     if (!status.ok()) {
       client->SetEventAsError(device_event, status);
+      return;
     }
+    client
+        ->AllocateAndRecordEvent(
+            device_event, local_device, stream,
+            "PjRtStreamExecutorRawBuffer::CopyRawHostToDevice",
+            [staging_buffer = std::move(staging_buffer)]() mutable {
+              staging_buffer.reset();
+            })
+        .IgnoreError();  // The returned device event carries the status.
   };
 
   ExecuteWhenReady(dependencies, client_->async_work_runner(),
@@ -233,17 +238,18 @@ PjRtStreamExecutorRawBuffer::CopyRawDeviceToHostAndReturnEvent(
       }
       return absl::OkStatus();
     }();
-    if (status.ok()) {
-      status = client->AllocateAndRecordEvent(
-          device_event, local_device, stream,
-          "PjRtStreamExecutorRawBuffer::CopyRawDeviceToHost",
-          [staging_buffer = std::move(staging_buffer)]() mutable {
-            staging_buffer.reset();
-          });
-    }
     if (!status.ok()) {
       client->SetEventAsError(device_event, status);
+      return;
     }
+    client
+        ->AllocateAndRecordEvent(
+            device_event, local_device, stream,
+            "PjRtStreamExecutorRawBuffer::CopyRawDeviceToHost",
+            [staging_buffer = std::move(staging_buffer)]() mutable {
+              staging_buffer.reset();
+            })
+        .IgnoreError();  // The returned device event carries the status.
   };
 
   ExecuteWhenReady(dependencies, client_->async_work_runner(),
