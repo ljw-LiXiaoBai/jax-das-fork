@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2021 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -2146,6 +2150,25 @@ TEST_F(DotMergerTest, MergeRespectsMaxSizeThreshold) {
     ASSERT_OK_AND_ASSIGN(bool changed, this->RunHloPass(&pass, module.get()));
     EXPECT_TRUE(changed);
   }
+}
+
+TEST_F(DotMergerTest, NoMergeLargeRuntimeConcatExceedingSharedSavings) {
+  absl::string_view module_string = R"(
+  HloModule module
+
+  ENTRY main {
+    lhs  = bf16[1024,3072] parameter(0)
+    rhs0 = bf16[3072,8192] parameter(1)
+    rhs1 = bf16[3072,8192] parameter(2)
+    dot0 = bf16[1024,8192] dot(lhs, rhs0), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    dot1 = bf16[1024,8192] dot(lhs, rhs1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    ROOT tuple = (bf16[1024,8192], bf16[1024,8192]) tuple(dot0, dot1)
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(module_string));
+  DotMerger pass(/*max_size_to_merge=*/64LL << 20);
+  ASSERT_OK_AND_ASSIGN(bool changed, this->RunHloPass(&pass, module.get()));
+  EXPECT_FALSE(changed);
 }
 
 }  // namespace

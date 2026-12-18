@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -1191,19 +1195,46 @@ GetPropagatedDimOrdersAndRequirementsIfProfitablyFusible(
     // becomes worth fusing. Look ahead and analyze operands here.
     bool accepted = false;
     if (hlo.IsElementwise() && hlo.operand_count() == 2) {
-      for (const HloInstruction* operand : hlo.operands()) {
-        if (operand->opcode() == HloOpcode::kBroadcast &&
-            (operand->operand(0)->opcode() == HloOpcode::kParameter ||
-             operand->operand(0)->opcode() == HloOpcode::kConstant) &&
-            std::holds_alternative<DimOrdersAndReqs>(
-                GetPropagatedDimOrdersAndRequirementsIfProfitablyFusible(
-                    *operand, TransformDirection::kOutputToInput,
-                    /*src_operand_index=*/std::nullopt,
-                    /*src_dim_order=*/
-                    dim_orders_and_requirements.dim_orders.at(operand),
-                    gpu_version, properties))) {
-          accepted = true;
-          break;
+      // Avoid duplicating shared elementwise inputs across multiple dots or stealing same-width ops that an upstream producer can fuse for free.
+      const HloInstruction* effective_out = &hlo;
+      while (effective_out->user_count() == 1 &&
+             HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kReshape>(
+                 effective_out->users()[0])) {
+        effective_out = effective_out->users()[0];
+      }
+      if (effective_out->user_count() <= 1) {
+        for (int i = 0; i < 2; ++i) {
+          const HloInstruction* operand = hlo.operand(i);
+          const HloInstruction* other = hlo.operand(1 - i);
+          if (operand->opcode() == HloOpcode::kBroadcast &&
+              (operand->operand(0)->opcode() == HloOpcode::kParameter ||
+               operand->operand(0)->opcode() == HloOpcode::kConstant)) {
+            const HloInstruction* other_src = other;
+            while (HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kReshape,
+                                    HloOpcode::kTranspose, HloOpcode::kSlice>(
+                other_src)) {
+              other_src = other_src->operand(0);
+            }
+            bool other_is_narrow_convert =
+                other_src->opcode() == HloOpcode::kConvert &&
+                primitive_util::BitWidth(
+                    other_src->operand(0)->shape().element_type()) <
+                    primitive_util::BitWidth(hlo.shape().element_type());
+            bool other_is_param_or_dequant =
+                other_src->opcode() == HloOpcode::kParameter ||
+                other_src->opcode() == HloOpcode::kConstant ||
+                other_is_narrow_convert;
+            if ((!gpu_version.IsRocm() || other_is_param_or_dequant) &&
+                std::holds_alternative<DimOrdersAndReqs>(
+                    GetPropagatedDimOrdersAndRequirementsIfProfitablyFusible(
+                        *operand, TransformDirection::kOutputToInput,
+                        /*src_operand_index=*/std::nullopt,
+                        dim_orders_and_requirements.dim_orders.at(operand),
+                        gpu_version, properties))) {
+              accepted = true;
+              break;
+            }
+          }
         }
       }
     }

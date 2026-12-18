@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2021 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -796,6 +800,25 @@ absl::StatusOr<std::vector<DotOperandUsage>> FindDotsToMerge(
       }
 
       const int64_t next_sum = sum_nc + cand_dot.concat_nc_size;
+      // Skip runtime concatenation of large non-constant operands when copy traffic exceeds shared-operand reuse (when size gating is active).
+      constexpr int64_t kMinRuntimeConcatBytes = 2LL << 20;
+      const int64_t runtime_concat_bytes =
+          batch * contracting *
+          ShapeUtil::ByteSizeOfPrimitiveType(
+              concat_op->shape().element_type()) *
+          next_sum;
+      const bool has_non_const_concat =
+          !cand_dot.concat_operand_source->IsConstant() ||
+          absl::c_any_of(group, [](const DotOperandUsage& member) {
+            return !member.concat_operand_source->IsConstant();
+          });
+      if (max_size_to_merge < std::numeric_limits<int64_t>::max() &&
+          has_non_const_concat &&
+          runtime_concat_bytes > kMinRuntimeConcatBytes &&
+          2 * runtime_concat_bytes >=
+              shared_op_bytes * static_cast<int64_t>(group.size())) {
+        continue;
+      }
       const double sum_runtime =
           cost_per_nc * next_sum + (group.size() + 1) * shared_op_bytes;
       if (shared_op_bytes * group.size() / sum_runtime <= kMinSavingsRatio) {

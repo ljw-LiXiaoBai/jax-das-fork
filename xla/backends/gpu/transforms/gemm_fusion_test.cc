@@ -2864,6 +2864,33 @@ ENTRY main {
   EXPECT_EQ(count, 13);
 }
 
+TEST_P(GemmFusionTest, DoNotDuplicateSharedBroadcastMultiplyAcrossDots) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+ENTRY e {
+  x = f32[1,128,64] parameter(0)
+  w = f32[64] parameter(1)
+  b = f32[1,128,64] broadcast(w), dimensions={2}
+  scaled = f32[1,128,64] multiply(x, b)
+  bc = f32[128,64] bitcast(scaled)
+  wg = f32[64,256] parameter(2)
+  wu = f32[64,256] parameter(3)
+  d0 = f32[128,256] dot(bc, wg), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  d1 = f32[128,256] dot(bc, wu), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  ROOT out = (f32[128,256], f32[128,256]) tuple(d0, d1)
+})"));
+
+  ASSERT_THAT(
+      GemmFusion(se::GpuComputeCapability{se::RocmComputeCapability("gfx936")})
+          .Run(module.get()),
+      IsOkAndHolds(false));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Tuple(m::Dot(m::Bitcast(m::Multiply()), m::Parameter()),
+                          m::Dot(m::Bitcast(m::Multiply()), m::Parameter()))));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla
