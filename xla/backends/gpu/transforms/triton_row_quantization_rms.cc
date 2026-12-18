@@ -49,11 +49,44 @@ limitations under the License.
 
 namespace xla::gpu::row_quantization {
 
-constexpr int64_t kRmsScaleWidth = 4096;
+constexpr int64_t kMinRmsRows = 256;
+constexpr int64_t kMinRmsWidth = 128;
+constexpr int64_t kMaxRmsWidth = 4096;
+// Fix two rows per CTA to match upstream num_warps=8 column reduction (warpsPerCTA[1]=2) and preserve FP32 reduction order.
+constexpr int64_t kRmsRowTile = 2;
+
+bool IsSupportedRmsShape(int64_t rows, int64_t width) {
+  return rows >= kMinRmsRows && rows % kRmsRowTile == 0 &&
+         width >= kMinRmsWidth && width <= kMaxRmsWidth && width % 16 == 0;
+}
+
+bool MatchesReciprocalWidth(const HloInstruction& hlo, int64_t width) {
+  const HloInstruction* constant = nullptr;
+  if (!Match(&hlo,
+             m::AnyOf<const HloInstruction>(
+                 m::Broadcast(m::ConstantScalar(&constant)),
+                 m::Broadcast(m::Convert(m::ConstantScalar(&constant))),
+                 m::Convert(m::Broadcast(m::ConstantScalar(&constant)))))) {
+    return false;
+  }
+  const std::optional<double> value = constant->literal().GetAsDouble({});
+  if (!value.has_value()) {
+    return false;
+  }
+  const float f32_inv = 1.0f / static_cast<float>(width);
+  const float f64_inv = static_cast<float>(1.0 / static_cast<double>(width));
+  return static_cast<float>(*value) == f32_inv ||
+         static_cast<float>(*value) == f64_inv;
+}
 
 HloInstruction* MatchFp32QuantizationDivide(HloInstruction& quantization,
-                                            const HloInstruction& scale) {
-  if (!HasShape(quantization, S8, {kRmsScaleRows, kRmsScaleWidth})) {
+                                            const HloInstruction& scale,
+                                            int64_t rows, int64_t* width_out) {
+  const Shape& shape = quantization.shape();
+  if (!shape.IsArray() || shape.element_type() != S8 ||
+      !IsColumnContiguousMatrix(shape) ||
+      shape.dimensions(0) != rows ||
+      !IsSupportedRmsShape(rows, shape.dimensions(1))) {
     return nullptr;
   }
   HloInstruction* divide = nullptr;
@@ -70,6 +103,9 @@ HloInstruction* MatchFp32QuantizationDivide(HloInstruction& quantization,
       divide->shape().element_type() != F32 ||
       !absl::c_equal(divisor->dimensions(), std::array<int64_t, 1>{0})) {
     return nullptr;
+  }
+  if (width_out != nullptr) {
+    *width_out = shape.dimensions(1);
   }
   return divide;
 }
@@ -89,7 +125,7 @@ struct RmsParameters {
 };
 
 std::optional<RmsParameters> MatchFp32RmsNormalization(
-    HloInstruction* normalized) {
+    HloInstruction* normalized, int64_t rows, int64_t width) {
   HloInstruction* input = nullptr;
   HloInstruction* weight = nullptr;
   HloInstruction* weight_broadcast = nullptr;
@@ -102,15 +138,17 @@ std::optional<RmsParameters> MatchFp32RmsNormalization(
                   m::Broadcast(&norms)),
               m::Broadcast(&weight_broadcast, m::Op(&weight).WithOpcode(
                                                   HloOpcode::kParameter)))) ||
-      !HasShape(*normalized, F32, {kRmsScaleRows, kRmsScaleWidth}) ||
-      !HasShape(*input, F32, {kRmsScaleRows, kRmsScaleWidth}) ||
-      !HasShape(*weight, F32, {kRmsScaleWidth}) ||
+      !HasShape(*normalized, F32, {rows, width}) ||
+      !HasShape(*input, F32, {rows, width}) ||
+      !HasShape(*weight, F32, {width}) ||
       !absl::c_equal(norms->dimensions(), std::array<int64_t, 1>{0}) ||
       !absl::c_equal(weight_broadcast->dimensions(),
                      std::array<int64_t, 1>{1})) {
     return std::nullopt;
   }
+
   HloInstruction* sum = nullptr;
+  HloInstruction* inv_width = nullptr;
   HloInstruction* eps = nullptr;
   auto eps_pattern = m::AnyOf<HloInstruction>(
       m::Broadcast(m::ConstantScalar(&eps)),
@@ -123,8 +161,9 @@ std::optional<RmsParameters> MatchFp32RmsNormalization(
                   m::Reduce(&sum,
                             m::Multiply(m::Op().Is(input), m::Op().Is(input)),
                             m::ConstantScalar(0)),
-                  BroadcastedScalar(1.0f / kRmsScaleWidth)),
+                  m::Op(&inv_width)),
               eps_pattern))) ||
+      inv_width == nullptr || !MatchesReciprocalWidth(*inv_width, width) ||
       eps == nullptr || !IsFinitePositiveScalar(*eps) ||
       !absl::c_equal(sum->dimensions(), std::array<int64_t, 1>{1}) ||
       !IsScalarReducer(*sum->to_apply(), HloOpcode::kAdd, F32)) {
@@ -134,13 +173,25 @@ std::optional<RmsParameters> MatchFp32RmsNormalization(
 }
 
 bool IsOriginalRmsBlockConfig(const xtile::BlockLevelFusionConfig& config,
-                              absl::Span<const int64_t> output_tile) {
-  return config.num_warps() == 8 && config.num_ctas() == 1 &&
-         config.num_stages() == 1 && config.num_tiles_per_pid() <= 1 &&
-         config.group_size() == 0 && !config.is_tma_allowed() &&
-         !config.is_warp_specialization_allowed() &&
-         config.waves_per_eu() == 0 && config.output_tiles_size() == 1 &&
-         absl::c_equal(config.output_tiles(0).sizes(), output_tile);
+                              int expected_rank,
+                              std::optional<int64_t> expected_width,
+                              int64_t min_row_tile = 1) {
+  if (config.num_warps() != 8 || config.num_ctas() != 1 ||
+      config.num_stages() != 1 || config.num_tiles_per_pid() > 1 ||
+      config.group_size() != 0 || config.is_tma_allowed() ||
+      config.is_warp_specialization_allowed() || config.waves_per_eu() != 0 ||
+      config.output_tiles_size() != 1) {
+    return false;
+  }
+  const auto& sizes = config.output_tiles(0).sizes();
+  if (sizes.size() != expected_rank || sizes[0] < min_row_tile) {
+    return false;
+  }
+  if (expected_rank == 2 &&
+      (!expected_width.has_value() || sizes[1] != *expected_width)) {
+    return false;
+  }
+  return true;
 }
 
 absl::Status UseRowReciprocal(HloInstruction* divide) {
@@ -178,6 +229,8 @@ absl::Status TryTuneRmsQuantization(HloInstruction* quantization,
                                     HloInstruction* divide,
                                     const HloInstruction& scale,
                                     RmsParameters scale_parameters,
+                                    int64_t rows, int64_t width,
+                                    int64_t orig_row_tile,
                                     const se::DeviceDescription& device,
                                     mlir::MLIRContext* context) {
   std::optional<GpuBackendConfig> parsed = TritonBlockConfig(*quantization);
@@ -185,9 +238,12 @@ absl::Status TryTuneRmsQuantization(HloInstruction* quantization,
       !IsPlainFusion(*quantization, /*allow_backend=*/true)) {
     return absl::OkStatus();
   }
+  constexpr int64_t row_tile = kRmsRowTile;
   auto& config = *parsed->mutable_fusion_backend_config()
                       ->mutable_block_level_fusion_config();
-  if (!IsOriginalRmsBlockConfig(config, {16, kRmsScaleWidth})) {
+  if (!IsOriginalRmsBlockConfig(config, /*expected_rank=*/2, width,
+                                /*min_row_tile=*/row_tile + 1) ||
+      config.output_tiles(0).sizes(0) != orig_row_tile) {
     return absl::OkStatus();
   }
   HloComputation* body = quantization->fused_instructions_computation();
@@ -195,7 +251,7 @@ absl::Status TryTuneRmsQuantization(HloInstruction* quantization,
     return absl::OkStatus();
   }
   std::optional<RmsParameters> parameters =
-      MatchFp32RmsNormalization(divide->mutable_operand(0));
+      MatchFp32RmsNormalization(divide->mutable_operand(0), rows, width);
   if (!parameters.has_value() ||
       quantization->operand(parameters->input) !=
           scale.operand(scale_parameters.input) ||
@@ -204,8 +260,8 @@ absl::Status TryTuneRmsQuantization(HloInstruction* quantization,
     return absl::OkStatus();
   }
 
-  // Preserve the two-row column reduction mapping while quantizing with four Wave64 groups.
-  config.mutable_output_tiles(0)->set_sizes(0, 2);
+  // Preserve the column reduction mapping while quantizing with four Wave64 groups.
+  config.mutable_output_tiles(0)->set_sizes(0, row_tile);
   config.set_num_warps(4);
   if (!SupportsTiling(*body, config, device, context)) {
     return absl::OkStatus();
@@ -221,21 +277,40 @@ absl::StatusOr<bool> TryTuneRmsScale(HloInstruction* fusion,
                                      const se::DeviceDescription& device,
                                      mlir::MLIRContext* context) {
   if (fusion->GetModule()->config().debug_options().xla_enable_fast_math() ||
-      !HasShape(*fusion, F32, {kRmsScaleRows}) ||
-      fusion->operand_count() != 2 || device.threads_per_block_limit() < 512) {
+      !fusion->shape().IsArray() || fusion->shape().element_type() != F32 ||
+      fusion->shape().dimensions().size() != 1 ||
+      !fusion->shape().is_static() || fusion->operand_count() != 2 ||
+      device.threads_per_block_limit() < 512) {
+    return false;
+  }
+  const int64_t rows = fusion->shape().dimensions(0);
+  if (rows < kMinRmsRows || rows % kRmsRowTile != 0 ||
+      !HasShape(*fusion, F32, {rows})) {
     return false;
   }
   std::optional<GpuBackendConfig> parsed = TritonBlockConfig(*fusion);
   if (!parsed.has_value() || !IsPlainFusion(*fusion, /*allow_backend=*/true)) {
     return false;
   }
+  int64_t width = 0;
+  for (HloInstruction* user : fusion->users()) {
+    int64_t candidate_width = 0;
+    if (TritonBlockConfig(*user).has_value() &&
+        MatchFp32QuantizationDivide(*user, *fusion, rows, &candidate_width) !=
+            nullptr) {
+      width = candidate_width;
+      break;
+    }
+  }
+  if (width == 0) {
+    return false;
+  }
+  constexpr int64_t row_tile = kRmsRowTile;
   auto& config = *parsed->mutable_fusion_backend_config()
                       ->mutable_block_level_fusion_config();
-  if (!IsOriginalRmsBlockConfig(config, {16}) ||
-      !absl::c_any_of(fusion->users(), [&](HloInstruction* user) {
-        return TritonBlockConfig(*user).has_value() &&
-               MatchFp32QuantizationDivide(*user, *fusion) != nullptr;
-      })) {
+  // Require the original row tile to exceed target row_tile for idempotent rewrites.
+  if (!IsOriginalRmsBlockConfig(config, /*expected_rank=*/1, std::nullopt,
+                                /*min_row_tile=*/row_tile + 1)) {
     return false;
   }
 
@@ -254,13 +329,14 @@ absl::StatusOr<bool> TryTuneRmsScale(HloInstruction* fusion,
     return false;
   }
   std::optional<RmsParameters> parameters =
-      MatchFp32RmsNormalization(normalized);
+      MatchFp32RmsNormalization(normalized, rows, width);
   if (!parameters.has_value()) {
     return false;
   }
 
-  // Reuse the verified eight-Wave64 reduction mapping for the two-row scale tile.
-  config.mutable_output_tiles(0)->set_sizes(0, 2);
+  const int64_t orig_row_tile = config.output_tiles(0).sizes(0);
+  // Reuse the verified eight-Wave64 reduction mapping for the scale tile.
+  config.mutable_output_tiles(0)->set_sizes(0, row_tile);
   if (!SupportsTiling(*body, config, device, context)) {
     return false;
   }
@@ -269,17 +345,20 @@ absl::StatusOr<bool> TryTuneRmsScale(HloInstruction* fusion,
     if (!user->IsCustomFusion()) {
       continue;
     }
-    HloInstruction* divide = MatchFp32QuantizationDivide(*user, *fusion);
-    if (divide != nullptr) {
+    int64_t user_width = 0;
+    HloInstruction* divide =
+        MatchFp32QuantizationDivide(*user, *fusion, rows, &user_width);
+    if (divide != nullptr && user_width == width) {
       ABSL_RETURN_IF_ERROR(TryTuneRmsQuantization(
-          user, divide, *fusion, *parameters, device, context));
+          user, divide, *fusion, *parameters, rows, width, orig_row_tile,
+          device, context));
     }
   }
   return true;
 }
 
-bool PlainLowPrecisionRmsFusion(const I& fusion,
-                                absl::Span<const int64_t> original_tile) {
+bool PlainLowPrecisionRmsFusion(const I& fusion, int expected_rank,
+                                std::optional<int64_t> expected_width) {
   const auto backend = TritonBlockConfig(fusion);
   if (!backend || !fusion.shape().IsArray() ||
       !IsPlainFusion(fusion, /*allow_backend=*/true) ||
@@ -292,7 +371,7 @@ bool PlainLowPrecisionRmsFusion(const I& fusion,
   const auto& config = backend->fusion_backend_config();
   return !config.allow_gfx936_triton_mof() &&
          IsOriginalRmsBlockConfig(config.block_level_fusion_config(),
-                                  original_tile) &&
+                                  expected_rank, expected_width) &&
          absl::c_all_of(fusion.fused_instructions_computation()->instructions(),
                         [](const I* op) {
                           return op->shape().IsArray() &&
@@ -302,58 +381,75 @@ bool PlainLowPrecisionRmsFusion(const I& fusion,
                         });
 }
 
-bool MatchLowPrecisionRmsNormalization(I* normalized, PrimitiveType type) {
+bool MatchLowPrecisionRmsNormalization(I* normalized, PrimitiveType type,
+                                       int64_t rows, int64_t width,
+                                       bool* bf16_narrowed_out) {
   I* input = nullptr;
   I* norms = nullptr;
   I* weights = nullptr;
   I* sum = nullptr;
+  I* inv_width = nullptr;
   auto x = m::Op(&input)
                .WithOpcode(HloOpcode::kParameter)
-               .WithShape(type, {kRmsScaleRows, kRmsScaleWidth});
-  auto w = m::Op()
-               .WithOpcode(HloOpcode::kParameter)
-               .WithShape(type, {kRmsScaleWidth});
+               .WithShape(type, {rows, width});
+  auto w = m::Op().WithOpcode(HloOpcode::kParameter).WithShape(type, {width});
   auto mean = [&](auto squares) {
     return m::MultiplyAnyOrder(
         m::Reduce(&sum, squares, m::ConstantScalar(0.0f).WithShape(F32, {})),
-        m::Broadcast(m::ConstantScalar(1.0f / kRmsScaleWidth)));
+        m::Op(&inv_width));
   };
   I* factor = nullptr;
-  const auto bf16_product = m::MultiplyAnyOrder(
-      m::Convert(x).WithShape(F32, {kRmsScaleRows, kRmsScaleWidth}),
-      m::Convert(m::Broadcast(&norms, m::Op(&factor))));
-  const auto bf16_narrow =
-      m::Convert(bf16_product).WithShape(BF16, {kRmsScaleRows, kRmsScaleWidth});
-  if (!(type == BF16
-            ? Match(normalized,
-                    m::MultiplyAnyOrder(
-                        m::Convert(bf16_narrow),
-                        m::Broadcast(&weights, m::Convert(w))))
-            : Match(normalized,
+  bool bf16_narrowed = false;
+  if (type == BF16) {
+    const auto bf16_product =
+        m::MultiplyAnyOrder(m::Convert(x).WithShape(F32, {rows, width}),
+                            m::Convert(m::Broadcast(&norms, m::Op(&factor))));
+    const auto bf16_narrow =
+        m::Convert(bf16_product).WithShape(BF16, {rows, width});
+    if (Match(normalized,
+              m::MultiplyAnyOrder(m::Convert(bf16_narrow),
+                                  m::Broadcast(&weights, m::Convert(w))))) {
+      bf16_narrowed = true;
+    } else if (!Match(normalized,
+                      m::MultiplyAnyOrder(
+                          m::MultiplyAnyOrder(
+                              m::Convert(x).WithShape(F32, {rows, width}),
+                              m::Broadcast(&norms, m::Op(&factor))),
+                          m::Broadcast(&weights, m::Convert(w))))) {
+      return false;
+    }
+  } else if (!Match(normalized,
                     m::MultiplyAnyOrder(
                         m::MultiplyAnyOrder(
                             x, m::Broadcast(&norms, m::Op(&factor))),
-                        m::Broadcast(&weights, w))))) {
+                        m::Broadcast(&weights, w)))) {
     return false;
   }
-  const auto promoted = m::Convert(m::Op().Is(input))
-                            .WithShape(F32, {kRmsScaleRows, kRmsScaleWidth});
+  const auto promoted =
+      m::Convert(m::Op().Is(input)).WithShape(F32, {rows, width});
   const auto bf16_mean = mean(m::Multiply(promoted, promoted));
   I* eps = nullptr;
   const auto bf16_eps =
-      m::Convert(m::Broadcast(m::ConstantScalar(&eps).WithShape(BF16, {})));
+      m::AnyOf<I>(m::Convert(m::Broadcast(m::ConstantScalar(&eps))),
+                  m::Broadcast(m::Convert(m::ConstantScalar(&eps))),
+                  m::Broadcast(m::ConstantScalar(&eps)));
   const auto fp16_mean = m::Convert(
       mean(m::Convert(m::Multiply(m::Op().Is(input), m::Op().Is(input)))));
   const auto fp16_eps =
       m::Broadcast(m::ConstantScalar(&eps).WithShape(F16, {}));
   const bool matched =
       type == BF16
-          ? Match(factor,
-                  m::Convert(m::Rsqrt(m::AddAnyOrder(bf16_mean, bf16_eps)))
-                      .WithShape(BF16, {kRmsScaleRows}))
+          ? (bf16_narrowed
+                 ? Match(factor, m::Convert(m::Rsqrt(m::AddAnyOrder(bf16_mean,
+                                                                    bf16_eps)))
+                                     .WithShape(BF16, {rows}))
+                 : Match(factor, m::Rsqrt(m::AddAnyOrder(bf16_mean, bf16_eps))
+                                     .WithShape(F32, {rows})))
           : Match(factor, m::Rsqrt(m::AddAnyOrder(fp16_mean, fp16_eps)));
-  return matched && eps != nullptr && IsFinitePositiveScalar(*eps) &&
-         IsRowBroadcast(*norms) &&
+  *bf16_narrowed_out = bf16_narrowed;
+  return matched && inv_width != nullptr &&
+         MatchesReciprocalWidth(*inv_width, width) && eps != nullptr &&
+         IsFinitePositiveScalar(*eps) && IsRowBroadcast(*norms) &&
          absl::c_equal(weights->dimensions(), std::array<int64_t, 1>{1}) &&
          absl::c_equal(sum->dimensions(), std::array<int64_t, 1>{1}) &&
          IsScalarReducer(*sum->to_apply(), HloOpcode::kAdd, F32) &&
@@ -392,35 +488,87 @@ bool SameLowPrecisionRmsNormalization(const I* q, const I* scale,
 
 absl::StatusOr<bool> TryFuseLowPrecisionRmsQuantization(
     I* scale, const se::DeviceDescription& device, mlir::MLIRContext* context) {
-  if (scale->user_count() != 2 || scale->operand_count() != 2 ||
-      !PlainLowPrecisionRmsFusion(*scale, {16})) {
+  if (scale->operand_count() != 2 || !scale->shape().IsArray() ||
+      scale->shape().dimensions().size() != 1 || !scale->shape().is_static() ||
+      !PlainLowPrecisionRmsFusion(*scale, /*expected_rank=*/1, std::nullopt)) {
     return false;
   }
-  const PrimitiveType arithmetic = scale->shape().element_type();
+  const int64_t rows = scale->shape().dimensions(0);
+  const PrimitiveType scale_type = scale->shape().element_type();
+  const bool inline_scale = scale_type == BF16;
+  const PrimitiveType arithmetic = inline_scale ? F32 : scale_type;
   const PrimitiveType type = arithmetic == F32 ? BF16 : F16;
-  const int64_t warps = type == BF16 ? 2 : 4;
-  if (device.threads_per_block_limit() < 64 * warps) {
+  if ((arithmetic != F32 && arithmetic != F16) || rows < kMinRmsRows ||
+      rows % kRmsRowTile != 0 || !HasShape(*scale, scale_type, {rows}) ||
+      scale->user_count() != (inline_scale ? 1 : 2)) {
     return false;
   }
+
   I* quantization = nullptr;
   I* external_scale = nullptr;
-  for (I* user : scale->users()) {
-    if (HasShape(*user, S8, {kRmsScaleRows, kRmsScaleWidth}) &&
-        user->operand_count() == 3 &&
-        PlainLowPrecisionRmsFusion(*user, {16, kRmsScaleWidth})) {
-      quantization = user;
-    } else {
-      external_scale = user;
+  auto is_quantization = [&](const I* user) {
+    return user->IsCustomFusion() &&
+           user->operand_count() == (inline_scale ? 2 : 3) &&
+           user->shape().IsArray() && user->shape().element_type() == S8 &&
+           IsColumnContiguousMatrix(user->shape()) &&
+           user->shape().dimensions(0) == rows &&
+           IsSupportedRmsShape(rows, user->shape().dimensions(1)) &&
+           PlainLowPrecisionRmsFusion(*user, /*expected_rank=*/2,
+                                      user->shape().dimensions(1));
+  };
+  if (inline_scale) {
+    external_scale = scale->users().front();
+    // Small-row upstream code inlines scale computation into q and emits a separate public BF16 scale.
+    for (I* candidate : scale->parent()->root_instruction()->operands()) {
+      if (is_quantization(candidate) &&
+          absl::c_all_of(scale->operands(), [&](const I* operand) {
+            return absl::c_count(candidate->operands(), operand) == 1;
+          })) {
+        if (quantization != nullptr) {
+          return false;
+        }
+        quantization = candidate;
+      }
+    }
+  } else {
+    for (I* user : scale->users()) {
+      if (is_quantization(user)) {
+        quantization = user;
+      } else {
+        external_scale = user;
+      }
     }
   }
   if (!quantization || !external_scale || quantization->user_count() != 1 ||
-      absl::c_count(quantization->operands(), scale) != 1) {
+      (!inline_scale && absl::c_count(quantization->operands(), scale) != 1)) {
+    return false;
+  }
+  const int64_t width = quantization->shape().dimensions(1);
+  int64_t row_tile = kRmsRowTile;
+  int64_t warps = 4;
+  if (type == BF16) {
+    // BF16 FP32 reductions are sensitive to Triton vectorization and warp layout; keep shared row tile and warp counts.
+    const auto scale_config = TritonBlockConfig(*scale);
+    const auto q_config = TritonBlockConfig(*quantization);
+    row_tile = scale_config->fusion_backend_config()
+                   .block_level_fusion_config()
+                   .output_tiles(0)
+                   .sizes(0);
+    if (row_tile != q_config->fusion_backend_config()
+                        .block_level_fusion_config()
+                        .output_tiles(0)
+                        .sizes(0)) {
+      return false;
+    }
+    warps = 8;
+  }
+  if (device.threads_per_block_limit() < warps * device.threads_per_warp()) {
     return false;
   }
   I* scale_2d = external_scale;
-  if (type == BF16) {
+  if (type == BF16 && !inline_scale) {
     if (external_scale->opcode() != HloOpcode::kConvert ||
-        !HasShape(*external_scale, BF16, {kRmsScaleRows}) ||
+        !HasShape(*external_scale, BF16, {rows}) ||
         !HasPlainSemantics(*external_scale) ||
         external_scale->user_count() != 1) {
       return false;
@@ -429,54 +577,70 @@ absl::StatusOr<bool> TryFuseLowPrecisionRmsQuantization(
   }
   I* root = scale->parent()->root_instruction();
   if (scale_2d->opcode() != HloOpcode::kBitcast ||
-      !HasShape(*scale_2d, type, {kRmsScaleRows, 1}) ||
-      !HasPlainSemantics(*scale_2d) || scale_2d->user_count() != 1 ||
-      root->opcode() != HloOpcode::kTuple || root->operand_count() < 2 ||
+      !HasShape(*scale_2d, type, {rows, 1}) || !HasPlainSemantics(*scale_2d) ||
+      scale_2d->user_count() != 1 || root->opcode() != HloOpcode::kTuple ||
+      root->operand_count() < 2 ||
       absl::c_count(root->operands(), quantization) != 1 ||
       absl::c_count(root->operands(), scale_2d) != 1 ||
       root->HasControlDependencies()) {
     return false;
   }
 
+  // Both fusions share inputs; check module options and input shapes only once.
+  if (scale->GetModule()->config().debug_options().xla_enable_fast_math() ||
+      scale->GetModule()
+          ->config()
+          .debug_options()
+          .xla_gpu_enable_fast_min_max() ||
+      !absl::c_all_of(scale->operands(), [&](const I* operand) {
+        return absl::c_count(quantization->operands(), operand) == 1;
+      })) {
+    return false;
+  }
+
+  I* scale_root = scale->fused_expression_root();
+  I* scale_arithmetic = scale_root;
+  if (inline_scale &&
+      !Match(scale_root,
+             m::Convert(m::Op(&scale_arithmetic).WithShape(F32, {rows})))) {
+    return false;
+  }
   I* max_abs = nullptr;
   I* scale_values = nullptr;
+  bool bf16_narrowed = false;
   const float negative_infinity = -std::numeric_limits<float>::infinity();
-  auto scale_pattern = [&](auto init, auto multiplier) {
+  auto max_scale = [&](auto init, auto multiplier) {
     return m::MultiplyAnyOrder(
-        m::Reduce(&max_abs, m::Abs(m::Op(&scale_values)), init),
-        m::Broadcast(multiplier));
+        m::Reduce(&max_abs, m::Abs(m::Op(&scale_values)), init), multiplier);
   };
-  I* scale_root = scale->fused_expression_root();
+  const auto bf16_init = m::AnyOf<I>(
+      m::Convert(m::ConstantScalar(negative_infinity).WithShape(BF16, {})),
+      m::ConstantScalar(negative_infinity).WithShape(F32, {}));
+  const auto bf16_mult = m::AnyOf<I>(BroadcastedScalar(kRotaryScaleFactor),
+                                     BroadcastedScalar(1.0f / 127.0f));
   if (!(type == BF16
-            ? Match(
-                  scale_root,
-                  scale_pattern(m::Convert(m::ConstantScalar(negative_infinity)
-                                               .WithShape(BF16, {})),
-                                m::Convert(m::ConstantScalar(kRotaryScaleFactor)
-                                               .WithShape(BF16, {}))))
-            : Match(
-                  scale_root,
-                  scale_pattern(
-                      m::ConstantScalar(negative_infinity).WithShape(F16, {}),
-                      m::ConstantScalar(static_cast<float>(half(1.0f / 127.0f)))
-                          .WithShape(F16, {})))) ||
+            ? Match(scale_arithmetic, max_scale(bf16_init, bf16_mult))
+            : Match(scale_root,
+                    max_scale(
+                        m::ConstantScalar(negative_infinity).WithShape(F16, {}),
+                        m::Broadcast(m::ConstantScalar(static_cast<float>(
+                                                           half(1.0f / 127.0f)))
+                                         .WithShape(F16, {}))))) ||
       !absl::c_equal(max_abs->dimensions(), std::array<int64_t, 1>{1}) ||
       !IsScalarReducer(*max_abs->to_apply(), HloOpcode::kMaximum, arithmetic) ||
-      !MatchLowPrecisionRmsNormalization(scale_values, type)) {
+      !MatchLowPrecisionRmsNormalization(scale_values, type, rows, width,
+                                         &bf16_narrowed)) {
     return false;
   }
 
   I* divide = nullptr;
   I* values = nullptr;
   I* divisor = nullptr;
-  const int64_t scale_index = quantization->operand_index(scale);
-  auto quotient = m::RoundNearestEven(
-      m::Divide(&divide, m::Op(&values),
-                m::Broadcast(&divisor, m::Parameter(scale_index))));
-  auto bf16_bound = [](float value) {
-    return m::Broadcast(
-        m::Convert(m::ConstantScalar(value).WithShape(BF16, {})));
-  };
+  const int64_t scale_index =
+      inline_scale ? -1 : quantization->operand_index(scale);
+  I* q_scale = nullptr;
+  auto quotient = m::RoundNearestEven(m::Divide(
+      &divide, m::Op(&values), m::Broadcast(&divisor, m::Op(&q_scale))));
   auto fp16_bound = [](float value) {
     return m::Broadcast(m::ConstantScalar(value).WithShape(F16, {}));
   };
@@ -484,9 +648,9 @@ absl::StatusOr<bool> TryFuseLowPrecisionRmsQuantization(
   if (!(type == BF16
             ? Match(q_root,
                     m::Convert(
-                        m::Convert(m::Clamp(bf16_bound(-127), quotient,
-                                            bf16_bound(127)))
-                            .WithShape(BF16, {kRmsScaleRows, kRmsScaleWidth})))
+                        m::Convert(m::Clamp(BroadcastedScalar(-127), quotient,
+                                            BroadcastedScalar(127)))
+                            .WithShape(BF16, {rows, width})))
             : Match(q_root, m::Convert(m::Clamp(fp16_bound(-127), quotient,
                                                 fp16_bound(127))))) ||
       !IsRowBroadcast(*divisor) || divisor->user_count() != 1 ||
@@ -494,8 +658,20 @@ absl::StatusOr<bool> TryFuseLowPrecisionRmsQuantization(
     return false;
   }
   if (!SameLowPrecisionRmsNormalization(values, scale_values, *quantization,
-                                        *scale)) {
+                                        *scale) ||
+      (inline_scale ? !SameLowPrecisionRmsNormalization(
+                          q_scale, scale_arithmetic, *quantization, *scale)
+                    : q_scale != quantization->fused_parameter(scale_index))) {
     return false;
+  }
+
+  if (type == BF16 && !inline_scale && !bf16_narrowed) {
+    // Independent scale and q coalescing may differ; preserve both original reductions and configs, hoisting only q row reciprocal.
+    auto backend = TritonBlockConfig(*quantization);
+    backend->mutable_fusion_backend_config()->set_lower_bounded_f16_to_s8(true);
+    ABSL_RETURN_IF_ERROR(UseRowReciprocal(divide));
+    ABSL_RETURN_IF_ERROR(quantization->set_backend_config(*backend));
+    return true;
   }
 
   HloComputation::Builder builder("low_precision_rms_quantization");
@@ -538,9 +714,15 @@ absl::StatusOr<bool> TryFuseLowPrecisionRmsQuantization(
     nodes.emplace(op, result);
     return result;
   };
-  I* new_scale = clone(clone, scale_root, scale_nodes);
-  quant_nodes.emplace(values, scale_nodes.at(scale_values));
-  quant_nodes.emplace(quantization->fused_parameter(scale_index), new_scale);
+  I* new_scale = nullptr;
+  if (inline_scale) {
+    // Triton multi-output requires scale to be an ancestor of q; keep the public BF16 convert outside the fusion.
+    new_scale = clone(clone, q_scale, quant_nodes);
+  } else {
+    new_scale = clone(clone, scale_root, scale_nodes);
+    quant_nodes.emplace(values, scale_nodes.at(scale_values));
+    quant_nodes.emplace(q_scale, new_scale);
+  }
 
   // Clone the quantization tail of q and share the normalization DAG between scale and q.
   I* new_q = clone(clone, q_root, quant_nodes);
@@ -559,9 +741,9 @@ absl::StatusOr<bool> TryFuseLowPrecisionRmsQuantization(
   block->set_num_stages(1);
   block->set_waves_per_eu(type == BF16 ? 4 : 0);
   auto* q_tile = block->add_output_tiles();
-  q_tile->add_sizes(2);
-  q_tile->add_sizes(kRmsScaleWidth);
-  block->add_output_tiles()->add_sizes(2);
+  q_tile->add_sizes(row_tile);
+  q_tile->add_sizes(width);
+  block->add_output_tiles()->add_sizes(row_tile);
 
   const Shape& shape = body->root_instruction()->shape();
   ABSL_ASSIGN_OR_RETURN(HloInstruction * fused,
@@ -578,7 +760,11 @@ absl::StatusOr<bool> TryFuseLowPrecisionRmsQuantization(
   HloComputation* old_q_body = quantization->fused_instructions_computation();
   HloComputation* old_scale_body = scale->fused_instructions_computation();
   ABSL_RETURN_IF_ERROR(parent->ReplaceInstruction(quantization, q));
-  // Keep the external BF16 convert and preserve the loop emitter NaN bit pattern.
+  if (inline_scale) {
+    scales = parent->AddInstruction(
+        scale_root->CloneWithNewOperands(scale_root->shape(), {scales}));
+    scales->set_metadata(scale->metadata());
+  }
   ABSL_RETURN_IF_ERROR(parent->ReplaceInstruction(scale, scales));
   ABSL_RETURN_IF_ERROR(module->RemoveEmbeddedComputation(old_q_body));
   ABSL_RETURN_IF_ERROR(module->RemoveEmbeddedComputation(old_scale_body));

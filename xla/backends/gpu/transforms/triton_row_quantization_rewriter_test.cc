@@ -1369,10 +1369,13 @@ TEST_F(TritonRowQuantizationRewriterTest,
 }
 
 TEST_F(TritonRowQuantizationRewriterTest, KeepsOtherRmsScaleLayouts) {
-  EXPECT_THAT(
-      ParseAndRewrite(absl::StrReplaceAll(kRmsScale, {{"8192", "4096"}}),
-                      Config(), false),
-      IsOk());
+  for (const auto& hlo : {
+           absl::StrReplaceAll(kRmsScale, {{"[8192,4096]{1,0}",
+                                            "[8192,4096]{0,1}"}}),
+           absl::StrReplaceAll(kRmsScale, {{"8192", "64"}}),
+       }) {
+    EXPECT_THAT(ParseAndRewrite(hlo, Config(), false), IsOk());
+  }
 }
 
 TEST_F(TritonRowQuantizationRewriterTest, FusesFp32RotaryIndexer) {
@@ -1709,9 +1712,11 @@ TEST_F(TritonRowQuantizationRewriterTest, FusesLowPrecisionRmsQuantization) {
     const auto& block =
         config->fusion_backend_config().block_level_fusion_config();
     ASSERT_EQ(block.output_tiles_size(), 2);
-    EXPECT_THAT(block.output_tiles(0).sizes(), ::testing::ElementsAre(2, 4096));
-    EXPECT_THAT(block.output_tiles(1).sizes(), ::testing::ElementsAre(2));
-    EXPECT_EQ(block.num_warps(), bf16 ? 2 : 4);
+    EXPECT_THAT(block.output_tiles(0).sizes(),
+                ::testing::ElementsAre(bf16 ? 16 : 2, 4096));
+    EXPECT_THAT(block.output_tiles(1).sizes(),
+                ::testing::ElementsAre(bf16 ? 16 : 2));
+    EXPECT_EQ(block.num_warps(), bf16 ? 8 : 4);
     EXPECT_EQ(block.waves_per_eu(), bf16 ? 4 : 0);
     EXPECT_EQ(block.num_ctas(), 1);
     EXPECT_EQ(block.num_stages(), 1);
@@ -2132,6 +2137,281 @@ TEST_F(TritonRowQuantizationRewriterTest,
     ASSERT_EQ(quant->opcode(), HloOpcode::kGetTupleElement);
     EXPECT_EQ(scale->operand(0), quant->operand(0));
     EXPECT_TRUE(quant->operand(0)->IsCustomFusion());
+    EXPECT_THAT(RewriteAndVerify(module.get(), false), IsOk());
+  }
+}
+
+TEST_F(TritonRowQuantizationRewriterTest,
+       PacksUnhoistedWideFp16DequantizationFor4096And6144) {
+  constexpr absl::string_view kFoldedUnhoistedFp16 = R"(
+HloModule folded_unhoisted_fp16
+dequantize {
+  values = f16[4096,COLS]{1,0} parameter(0)
+  scale = f16[4096]{0} parameter(1)
+  row_scale = f16[4096,COLS]{1,0} broadcast(scale), dimensions={0}
+  quotient = f16[4096,COLS]{1,0} divide(values, row_scale)
+  rounded = f16[4096,COLS]{1,0} round-nearest-even(quotient)
+  lo = f16[] constant(-127)
+  hi = f16[] constant(127)
+  lower = f16[4096,COLS]{1,0} broadcast(lo), dimensions={}
+  upper = f16[4096,COLS]{1,0} broadcast(hi), dimensions={}
+  clamped = f16[4096,COLS]{1,0} clamp(lower, rounded, upper)
+  zero = f16[] constant(0)
+  zeros = f16[4096,COLS]{1,0} broadcast(zero), dimensions={}
+  mag = f16[4096,COLS]{1,0} abs(clamped)
+  nonzero = pred[4096,COLS]{1,0} compare(mag, zeros), direction=GT
+  normalized = f16[4096,COLS]{1,0} select(nonzero, clamped, zeros)
+  ROOT result = f16[4096,COLS]{1,0} multiply(normalized, row_scale)
+}
+ENTRY main {
+  values = f16[4096,COLS]{1,0} parameter(0)
+  scale = f16[4096]{0} parameter(1)
+  ROOT result = f16[4096,COLS]{1,0} fusion(values, scale), kind=kLoop, calls=dequantize
+}
+)";
+  se::DeviceDescription gfx938 = Gfx936();
+  gfx938.set_gpu_compute_capability(
+      se::GpuComputeCapability(se::RocmComputeCapability{"gfx938"}));
+  for (absl::string_view cols : {"4096", "6144"}) {
+    SCOPED_TRACE(cols);
+    const std::string hlo =
+        absl::StrReplaceAll(kFoldedUnhoistedFp16, {{"COLS", cols}});
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndRewrite(hlo, Config(), true));
+    const auto* fusion = module->entry_computation()->root_instruction();
+    ASSERT_TRUE(fusion->IsCustomFusion());
+    ASSERT_EQ(fusion->operand_count(), 2);
+    EXPECT_EQ(fusion->operand(1)->opcode(), HloOpcode::kBitcast);
+    EXPECT_EQ(fusion->operand(1)->shape().element_type(), U32);
+    EXPECT_THAT(fusion->operand(1)->shape().dimensions(),
+                ::testing::ElementsAre(2048));
+    EXPECT_THAT(RewriteAndVerify(module.get(), false), IsOk());
+
+    TF_ASSERT_OK_AND_ASSIGN(auto m938,
+                            ParseAndReturnVerifiedModule(hlo, Config()));
+    EXPECT_THAT(TritonRowQuantizationRewriter(gfx938, &context_).Run(m938.get()),
+                IsOkAndHolds(false));
+  }
+}
+
+TEST_F(TritonRowQuantizationRewriterTest,
+       FusesGeneralizedRmsShapesAcrossDtypes) {
+  for (const auto& [rows, width, inv_width, orig_tile] : {
+           std::tuple<absl::string_view, absl::string_view, absl::string_view,
+                      absl::string_view>{"4096", "4096", "0.000244140625",
+                                         "16"},
+           {"8192", "3584", "0.000279017857", "16"},
+       }) {
+    const std::string hlo = absl::StrReplaceAll(
+        kRmsScale,
+        {{"[8192,4096]", absl::StrCat("[", rows, ",", width, "]")},
+         {"[8192]", absl::StrCat("[", rows, "]")},
+         {"[4096]", absl::StrCat("[", width, "]")},
+         {"0.000244140625", inv_width},
+         {"\"sizes\":[\"16\",\"4096\"]",
+          absl::StrCat("\"sizes\":[\"", orig_tile, "\",\"", width, "\"]")},
+         {"\"sizes\":[\"16\"]",
+          absl::StrCat("\"sizes\":[\"", orig_tile, "\"]")}});
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndRewrite(hlo, Config(), true));
+    const auto* quant =
+        module->entry_computation()->root_instruction()->operand(0);
+    auto backend = quant->backend_config<GpuBackendConfig>();
+    ASSERT_THAT(backend.status(), IsOk());
+    EXPECT_EQ(backend->fusion_backend_config()
+                  .block_level_fusion_config()
+                  .output_tiles(0)
+                  .sizes(0),
+              2);
+    EXPECT_TRUE(
+        backend->fusion_backend_config().has_fp32_rms_quantization_scale_operand());
+    EXPECT_THAT(RewriteAndVerify(module.get(), false), IsOk());
+  }
+  {
+    const std::string fp32_5120 = absl::StrReplaceAll(
+        kRmsScale,
+        {{"4096", "5120"},
+         {"0.000244140625", "0.0001953125"},
+         {"\"sizes\":[\"16\",\"4096\"]", "\"sizes\":[\"8\",\"5120\"]"},
+         {"\"sizes\":[\"16\"]", "\"sizes\":[\"8\"]"}});
+    EXPECT_THAT(ParseAndRewrite(fp32_5120, Config(), false), IsOk());
+  }
+  {
+    const std::string fp32_odd_rows = absl::StrReplaceAll(
+        kRmsScale, {{"[8192,4096]", "[1025,4096]"}, {"[8192]", "[1025]"}});
+    EXPECT_THAT(ParseAndRewrite(fp32_odd_rows, Config(), false), IsOk());
+  }
+
+  struct ShapeCase {
+    absl::string_view rows;
+    absl::string_view width;
+    absl::string_view inv_width;
+    absl::string_view orig_tile;
+  };
+  for (const ShapeCase& c : {
+           ShapeCase{"1024", "4096", "0.000244140625", "16"},
+           ShapeCase{"4096", "4096", "0.000244140625", "16"},
+           ShapeCase{"8192", "2048", "0.00048828125", "32"},
+           ShapeCase{"8192", "3584", "0.000279017857", "16"},
+       }) {
+    SCOPED_TRACE(c.width);
+    const std::string hlo = absl::StrReplaceAll(
+        kFp16RmsQuant,
+        {{"[8192,4096]", absl::StrCat("[", c.rows, ",", c.width, "]")},
+         {"[8192,1]", absl::StrCat("[", c.rows, ",1]")},
+         {"[8192]", absl::StrCat("[", c.rows, "]")},
+         {"[4096]", absl::StrCat("[", c.width, "]")},
+         {"0.000244140625", c.inv_width},
+         {"\"sizes\":[\"16\",\"4096\"]",
+          absl::StrCat("\"sizes\":[\"", c.orig_tile, "\",\"", c.width, "\"]")},
+         {"\"sizes\":[\"16\"]",
+          absl::StrCat("\"sizes\":[\"", c.orig_tile, "\"]")}});
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndRewrite(hlo, Config(), true));
+    const auto* q_gte =
+        module->entry_computation()->root_instruction()->operand(0);
+    ASSERT_EQ(q_gte->opcode(), HloOpcode::kGetTupleElement);
+    const auto* fusion = q_gte->operand(0);
+    ASSERT_TRUE(fusion->IsCustomFusion());
+    auto backend = fusion->backend_config<GpuBackendConfig>();
+    ASSERT_THAT(backend.status(), IsOk());
+    EXPECT_TRUE(backend->fusion_backend_config().allow_gfx936_triton_mof());
+    EXPECT_EQ(backend->fusion_backend_config()
+                  .block_level_fusion_config()
+                  .output_tiles(0)
+                  .sizes(0),
+              2);
+    EXPECT_THAT(RewriteAndVerify(module.get(), false), IsOk());
+  }
+  {
+    const std::string fp16_8192 = absl::StrReplaceAll(
+        kFp16RmsQuant,
+        {{"[8192,4096]", "[8192,8192]"},
+         {"[4096]", "[8192]"},
+         {"0.000244140625", "0.0001220703125"},
+         {"\"sizes\":[\"16\",\"4096\"]", "\"sizes\":[\"8\",\"8192\"]"},
+         {"\"sizes\":[\"16\"]", "\"sizes\":[\"8\"]"}});
+    EXPECT_THAT(ParseAndRewrite(fp16_8192, Config(), false), IsOk());
+  }
+
+  {
+    const std::string bf16_4096 = absl::StrReplaceAll(
+        kBf16RmsQuant,
+        {{"[8192,4096]", "[4096,4096]"},
+         {"[8192,1]", "[4096,1]"},
+         {"[8192]", "[4096]"},
+         {"constant.41 = bf16[] constant(1e-06)\n"
+          "  broadcast.32 = bf16[4096]{0} broadcast(constant.41), dimensions={}\n"
+          "  convert.73 = f32[4096]{0} convert(broadcast.32)",
+          "constant.41 = f32[] constant(1e-06)\n"
+          "  convert.73 = f32[4096]{0} broadcast(constant.41), dimensions={}"},
+         {"constant.55 = bf16[] constant(1e-06)\n"
+          "  broadcast.40 = bf16[4096]{0} broadcast(constant.55), dimensions={}\n"
+          "  convert.81 = f32[4096]{0} convert(broadcast.40)",
+          "constant.55 = f32[] constant(1e-06)\n"
+          "  convert.81 = f32[4096]{0} broadcast(constant.55), dimensions={}"}});
+    TF_ASSERT_OK_AND_ASSIGN(auto module,
+                            ParseAndRewrite(bf16_4096, Config(), true));
+    const auto* q_gte =
+        module->entry_computation()->root_instruction()->operand(0);
+    ASSERT_EQ(q_gte->opcode(), HloOpcode::kGetTupleElement);
+    EXPECT_TRUE(q_gte->operand(0)->IsCustomFusion());
+    EXPECT_THAT(RewriteAndVerify(module.get(), false), IsOk());
+  }
+  {
+    const std::string bf16_pure_f32 = R"(
+region_0.1 {
+  reduce_sum.3 = f32[] parameter(0)
+  reduce_sum.4 = f32[] parameter(1)
+  ROOT reduce_sum.5.0 = f32[] add(reduce_sum.3, reduce_sum.4)
+}
+
+region_1.2 {
+  reduce_max.3 = f32[] parameter(0)
+  reduce_max.4 = f32[] parameter(1)
+  ROOT reduce_max.5.0 = f32[] maximum(reduce_max.3, reduce_max.4)
+}
+
+fused_q {
+  constant_11 = f32[] constant(-127)
+  max_bcast = f32[8192,3584]{1,0} broadcast(constant_11), dimensions={}
+  param_1 = bf16[8192,3584]{1,0} parameter(1)
+  conv_x = f32[8192,3584]{1,0} convert(param_1)
+  sq = f32[8192,3584]{1,0} multiply(conv_x, conv_x)
+  c0 = f32[] constant(0)
+  rsum = f32[8192]{0} reduce(sq, c0), dimensions={1}, to_apply=region_0.1
+  cinv = f32[] constant(0.000279017857)
+  binv = f32[8192]{0} broadcast(cinv), dimensions={}
+  mean = f32[8192]{0} multiply(rsum, binv)
+  ceps = f32[] constant(1e-06)
+  beps = f32[8192]{0} broadcast(ceps), dimensions={}
+  add_eps = f32[8192]{0} add(mean, beps)
+  rsq = f32[8192]{0} rsqrt(add_eps)
+  brsq = f32[8192,3584]{1,0} broadcast(rsq), dimensions={0}
+  normed = f32[8192,3584]{1,0} multiply(conv_x, brsq)
+  param_2 = bf16[3584]{0} parameter(2)
+  conv_w = f32[3584]{0} convert(param_2)
+  bw = f32[8192,3584]{1,0} broadcast(conv_w), dimensions={1}
+  scaled = f32[8192,3584]{1,0} multiply(normed, bw)
+  param_0 = f32[8192]{0} parameter(0)
+  bscale = f32[8192,3584]{1,0} broadcast(param_0), dimensions={0}
+  div = f32[8192,3584]{1,0} divide(scaled, bscale)
+  rnd = f32[8192,3584]{1,0} round-nearest-even(div)
+  constant_10 = f32[] constant(127)
+  min_bcast = f32[8192,3584]{1,0} broadcast(constant_10), dimensions={}
+  clamped = f32[8192,3584]{1,0} clamp(max_bcast, rnd, min_bcast)
+  bf16_q = bf16[8192,3584]{1,0} convert(clamped)
+  ROOT out_q = s8[8192,3584]{1,0} convert(bf16_q)
+}
+
+fused_s {
+  param_1 = bf16[8192,3584]{1,0} parameter(1)
+  conv_x = f32[8192,3584]{1,0} convert(param_1)
+  sq = f32[8192,3584]{1,0} multiply(conv_x, conv_x)
+  c0 = f32[] constant(0)
+  rsum = f32[8192]{0} reduce(sq, c0), dimensions={1}, to_apply=region_0.1
+  cinv = f32[] constant(0.000279017857)
+  binv = f32[8192]{0} broadcast(cinv), dimensions={}
+  mean = f32[8192]{0} multiply(rsum, binv)
+  ceps = f32[] constant(1e-06)
+  beps = f32[8192]{0} broadcast(ceps), dimensions={}
+  add_eps = f32[8192]{0} add(mean, beps)
+  rsq = f32[8192]{0} rsqrt(add_eps)
+  brsq = f32[8192,3584]{1,0} broadcast(rsq), dimensions={0}
+  normed = f32[8192,3584]{1,0} multiply(conv_x, brsq)
+  param_0 = bf16[3584]{0} parameter(0)
+  conv_w = f32[3584]{0} convert(param_0)
+  bw = f32[8192,3584]{1,0} broadcast(conv_w), dimensions={1}
+  scaled = f32[8192,3584]{1,0} multiply(normed, bw)
+  abs_v = f32[8192,3584]{1,0} abs(scaled)
+  cinf = f32[] constant(-inf)
+  rmax = f32[8192]{0} reduce(abs_v, cinf), dimensions={1}, to_apply=region_1.2
+  cfac = f32[] constant(0.00787353516)
+  bfac = f32[8192]{0} broadcast(cfac), dimensions={}
+  ROOT out_s = f32[8192]{0} multiply(rmax, bfac)
+}
+
+ENTRY main {
+  w = bf16[3584]{0} parameter(1)
+  x = bf16[8192,3584]{1,0} parameter(0)
+  scale = f32[8192]{0} fusion(w, x), kind=kCustom, calls=fused_s, backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{"num_warps":"8","output_tiles":[{"sizes":["16"]}],"num_ctas":1,"num_stages":1}}}
+  scale_bf16 = bf16[8192]{0} convert(scale)
+  public_scale = bf16[8192,1]{1,0} bitcast(scale_bf16)
+  quant = s8[8192,3584]{1,0} fusion(scale, x, w), kind=kCustom, calls=fused_q, backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{"num_warps":"8","output_tiles":[{"sizes":["16","3584"]}],"num_ctas":1,"num_stages":1}}}
+  ROOT tuple.1 = (s8[8192,3584]{1,0}, bf16[8192,1]{1,0}) tuple(quant, public_scale)
+}
+)";
+    TF_ASSERT_OK_AND_ASSIGN(auto module,
+                            ParseAndRewrite(bf16_pure_f32, Config(), true));
+    const HloInstruction* fusion =
+        module->entry_computation()->root_instruction()->operand(0);
+    ASSERT_TRUE(fusion->IsCustomFusion());
+    auto backend = fusion->backend_config<GpuBackendConfig>();
+    ASSERT_THAT(backend.status(), IsOk());
+    EXPECT_FALSE(backend->fusion_backend_config().allow_gfx936_triton_mof());
+    EXPECT_TRUE(backend->fusion_backend_config().lower_bounded_f16_to_s8());
+    EXPECT_EQ(backend->fusion_backend_config()
+                  .block_level_fusion_config()
+                  .output_tiles(0)
+                  .sizes(0),
+              16);
     EXPECT_THAT(RewriteAndVerify(module.get(), false), IsOk());
   }
 }

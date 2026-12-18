@@ -23,6 +23,7 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
@@ -286,6 +287,117 @@ TEST_F(FoldSharedReductionEpilogueTest,
     std::string hlo(kGroupNorm);
     hlo.replace(hlo.find(kOldEps), kOldEps.size(), bad_eps);
     auto parsed = ParseAndReturnVerifiedModule(hlo);
+    ASSERT_THAT(parsed.status(), IsOk());
+    EXPECT_THAT(FoldSharedReductionEpilogue(Gfx936()).Run(parsed->get()),
+                IsOkAndHolds(false));
+  }
+}
+
+TEST_F(FoldSharedReductionEpilogueTest,
+       FoldsGeneralizedGroupNormShapesAndDtypes) {
+  {
+    const std::string f16_gn = absl::StrReplaceAll(
+        kGroupNorm,
+        {{"bf16", "f16"},
+         {"[8,256,32,32]", "[4,128,32,32]"},
+         {"[8,32,8,32,32]", "[4,32,4,32,32]"},
+         {"[8,32,8192]", "[4,32,4096]"},
+         {"[8,32]", "[4,32]"},
+         {"[256]", "[128]"},
+         {"0.0001220703125", "0.000244140625"}});
+    auto parsed = ParseAndReturnVerifiedModule(f16_gn);
+    ASSERT_THAT(parsed.status(), IsOk());
+    auto module = std::move(parsed).value();
+    EXPECT_THAT(FoldSharedReductionEpilogue(Gfx936()).Run(module.get()),
+                IsOkAndHolds(true));
+    EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+    EXPECT_EQ(module->entry_computation()->instruction_count(), 6);
+    EXPECT_THAT(FoldSharedReductionEpilogue(Gfx936()).Run(module.get()),
+                IsOkAndHolds(false));
+  }
+
+  {
+    constexpr absl::string_view kF32GroupNorm = R"(
+HloModule f32_group_norm
+sum {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT result = f32[] add(b, a)
+}
+sum_image {
+  x = f32[2,512,32,32]{3,2,1,0} parameter(0)
+  split = f32[2,32,16,32,32]{4,3,2,1,0} bitcast(x)
+  flat = f32[2,32,16384]{2,1,0} bitcast(split)
+  init = f32[] constant(0)
+  ROOT stats = f32[2,32]{1,0} reduce(flat, init), dimensions={2}, to_apply=sum
+}
+mean_body {
+  s = f32[2,32]{1,0} parameter(0)
+  c = f32[] constant(6.103515625e-05)
+  coeff = f32[2,32]{1,0} broadcast(c), dimensions={}
+  ROOT mean = f32[2,32]{1,0} multiply(s, coeff)
+}
+sum_squared_delta {
+  x = f32[2,512,32,32]{3,2,1,0} parameter(0)
+  mean = f32[2,32]{1,0} parameter(1)
+  split = f32[2,32,16,32,32]{4,3,2,1,0} bitcast(x)
+  means = f32[2,32,16,32,32]{4,3,2,1,0} broadcast(mean), dimensions={0,1}
+  delta = f32[2,32,16,32,32]{4,3,2,1,0} subtract(split, means)
+  squared = f32[2,32,16,32,32]{4,3,2,1,0} multiply(delta, delta)
+  flat = f32[2,32,16384]{2,1,0} bitcast(squared)
+  init = f32[] constant(0)
+  ROOT stats = f32[2,32]{1,0} reduce(flat, init), dimensions={2}, to_apply=sum
+}
+inverse_body {
+  s = f32[2,32]{1,0} parameter(0)
+  c = f32[] constant(6.103515625e-05)
+  coeff = f32[2,32]{1,0} broadcast(c), dimensions={}
+  eps = f32[] constant(1e-5)
+  eps_rows = f32[2,32]{1,0} broadcast(eps), dimensions={}
+  variance = f32[2,32]{1,0} multiply(s, coeff)
+  stabilized = f32[2,32]{1,0} add(variance, eps_rows)
+  ROOT inv = f32[2,32]{1,0} rsqrt(stabilized)
+}
+output_body {
+  x = f32[2,512,32,32]{3,2,1,0} parameter(0)
+  mean = f32[2,32]{1,0} parameter(1)
+  inv = f32[2,32]{1,0} parameter(2)
+  split = f32[2,32,16,32,32]{4,3,2,1,0} bitcast(x)
+  means = f32[2,32,16,32,32]{4,3,2,1,0} broadcast(mean), dimensions={0,1}
+  invs = f32[2,32,16,32,32]{4,3,2,1,0} broadcast(inv), dimensions={0,1}
+  centered = f32[2,32,16,32,32]{4,3,2,1,0} subtract(split, means)
+  normalized = f32[2,32,16,32,32]{4,3,2,1,0} multiply(centered, invs)
+  ROOT result = f32[2,512,32,32]{3,2,1,0} bitcast(normalized)
+}
+ENTRY main {
+  x = f32[2,512,32,32]{3,2,1,0} parameter(0)
+  total = f32[2,32]{1,0} fusion(x), kind=kInput, calls=sum_image
+  mean = f32[2,32]{1,0} fusion(total), kind=kLoop, calls=mean_body
+  variance = f32[2,32]{1,0} fusion(x, mean), kind=kInput, calls=sum_squared_delta
+  inv = f32[2,32]{1,0} fusion(variance), kind=kLoop, calls=inverse_body
+  ROOT result = f32[2,512,32,32]{3,2,1,0} fusion(x, mean, inv), kind=kLoop, calls=output_body
+}
+)";
+    auto parsed = ParseAndReturnVerifiedModule(kF32GroupNorm);
+    ASSERT_THAT(parsed.status(), IsOk());
+    auto module = std::move(parsed).value();
+    EXPECT_THAT(FoldSharedReductionEpilogue(Gfx936()).Run(module.get()),
+                IsOkAndHolds(true));
+    EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+    EXPECT_EQ(module->entry_computation()->instruction_count(), 4);
+    EXPECT_THAT(FoldSharedReductionEpilogue(Gfx936()).Run(module.get()),
+                IsOkAndHolds(false));
+  }
+
+  {
+    const std::string huge_gn = absl::StrReplaceAll(
+        kGroupNorm,
+        {{"[8,256,32,32]", "[2,256,128,128]"},
+         {"[8,32,8,32,32]", "[2,32,8,128,128]"},
+         {"[8,32,8192]", "[2,32,131072]"},
+         {"[8,32]", "[2,32]"},
+         {"0.0001220703125", "7.62939453125e-06"}});
+    auto parsed = ParseAndReturnVerifiedModule(huge_gn);
     ASSERT_THAT(parsed.status(), IsOk());
     EXPECT_THAT(FoldSharedReductionEpilogue(Gfx936()).Run(parsed->get()),
                 IsOkAndHolds(false));

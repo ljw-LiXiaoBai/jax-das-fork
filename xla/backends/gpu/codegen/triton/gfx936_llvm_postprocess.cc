@@ -256,7 +256,7 @@ void ApplyGfx936QuantizationHints(const FusionBackendConfig& config,
       stores.push_back(store);
     }
   }
-  if (stores.size() != (rms ? 2 : 1) ||
+  if ((rms ? (stores.empty() || stores.size() > 4) : (stores.size() != 1)) ||
       (rms && !HoistRmsScaleReciprocals(kernel, scale))) {
     return;
   }

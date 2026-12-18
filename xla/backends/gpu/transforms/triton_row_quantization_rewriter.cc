@@ -77,8 +77,13 @@ absl::StatusOr<bool> TritonRowQuantizationRewriter::RunImpl(
         rotary_scales.push_back(instruction);
       }
       if (allow_low_precision_rewrite && instruction->IsCustomFusion() &&
-          (HasShape(*instruction, F16, {kRmsScaleRows}) ||
-           HasShape(*instruction, F32, {kRmsScaleRows}))) {
+          instruction->shape().IsArray() && instruction->shape().is_static() &&
+          instruction->shape().dimensions().size() == 1 &&
+          instruction->shape().dimensions(0) >= 256 &&
+          instruction->shape().dimensions(0) % 2 == 0 &&
+          (instruction->shape().element_type() == F16 ||
+           instruction->shape().element_type() == F32 ||
+           instruction->shape().element_type() == BF16)) {
         low_precision_rms_scales.push_back(instruction);
       }
       ABSL_ASSIGN_OR_RETURN(

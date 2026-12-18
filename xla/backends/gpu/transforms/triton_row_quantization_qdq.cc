@@ -300,7 +300,9 @@ absl::StatusOr<bool> ReplaceWithPackedRowFusion(
   }
   ABSL_RETURN_IF_ERROR(parent->ReplaceInstruction(fusion, candidate));
   ABSL_RETURN_IF_ERROR(module->RemoveEmbeddedComputation(body));
-  ABSL_RETURN_IF_ERROR(module->RemoveEmbeddedComputation(precompute));
+  if (precompute != nullptr) {
+    ABSL_RETURN_IF_ERROR(module->RemoveEmbeddedComputation(precompute));
+  }
   return true;
 }
 
@@ -407,6 +409,48 @@ absl::StatusOr<bool> TryUseWideFp16Dequantization(
     return false;
   }
   if (tiles_per_row != 1) {
+    // For 2-4 tiles with folded S8 round-trip, pack row scales and inline reciprocals.
+    if (tiles_per_row >= 2 && tiles_per_row <= 4 && folded &&
+        Match(quotient,
+              m::Divide(m::Parameter(&input), m::Op().Is(scale_broadcast))) &&
+        ShapeUtil::Equal(input->shape(), root->shape()) &&
+        quotient->user_count() == 1 && normalized->user_count() == 1) {
+      const int64_t rows = root->shape().dimensions(0);
+      if (rows % 2 == 0 && HasShape(*scale_broadcast->operand(0), F16, {rows})) {
+        HloInstruction* input_value =
+            fusion->mutable_operand(input->parameter_number());
+        HloInstruction* scale_value =
+            fusion->mutable_operand(scale->parameter_number());
+        HloComputation::Builder builder("row_dequantization");
+        auto* input_param = builder.AddInstruction(
+            HloInstruction::CreateParameter(0, input->shape(), "values"));
+        const Shape packed_shape = ShapeUtil::MakeShape(U32, {rows / 2});
+        auto* packed_param = builder.AddInstruction(
+            HloInstruction::CreateParameter(1, packed_shape, "packed_scale"));
+        auto* row_scale = UnpackRowScale(
+            builder, packed_param, scale_broadcast->operand(0)->shape(), rows);
+        auto* inline_quotient =
+            InlineFp16RowReciprocal(&builder, input_param, row_scale);
+        absl::flat_hash_map<const HloInstruction*, HloInstruction*> values = {
+            {input, input_param},
+            {scale_broadcast->operand(0), row_scale},
+            {quotient, inline_quotient}};
+        HloInstruction* result =
+            CloneDequantizationResult(builder, *body, values);
+        if (result != nullptr) {
+          ABSL_ASSIGN_OR_RETURN(
+              bool packed,
+              ReplaceWithPackedRowFusion(fusion, input_value, scale_value,
+                                         /*precompute=*/nullptr, builder,
+                                         result, packed_shape, backend, device,
+                                         context));
+          if (packed) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
     HloInstruction* inv_scale = nullptr;
     HloInstruction* inv_broadcast = nullptr;
     // Merge four-tile rows when the reciprocal is exclusive; keep standalone reciprocals for other wide rows.
