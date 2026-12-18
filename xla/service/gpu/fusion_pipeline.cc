@@ -30,6 +30,7 @@ limitations under the License.
 #include "xla/backends/gpu/transforms/priority_fusion.h"
 #include "xla/backends/gpu/transforms/ragged_dot_fusion_rewriter.h"
 #include "xla/backends/gpu/transforms/sort_iota_fusion.h"
+#include "xla/backends/gpu/transforms/triton_row_quantization_rewriter.h"
 #include "xla/backends/gpu/transforms/variadic_op_splitter.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/pass/hlo_pass_fix.h"
@@ -99,6 +100,7 @@ HloPassPipeline FusionPipeline(
   fusion.AddPass<HloDCE>();
 
   fusion.AddPass<FoldSharedReductionEpilogue>(gpu_device_info);
+  fusion.AddPass<TritonRowQuantizationRewriter>(gpu_device_info, mlir_context);
 
   return fusion;
 }
