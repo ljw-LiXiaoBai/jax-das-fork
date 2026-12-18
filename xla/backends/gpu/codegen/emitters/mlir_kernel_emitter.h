@@ -207,7 +207,8 @@ class MlirKernelFusion final : public KernelFusionInterface {
  private:
   xla::Future<KernelDefinition<LlvmKernelSource>> EmitLlvmModule(
       const HloFusionInstruction& fusion, const std::string& kernel_name,
-      IrEmitterContext& parent_context, bool streaming_row_output) const;
+      IrEmitterContext& parent_context,
+      const char* wide_row_waves_per_eu) const;
   std::unique_ptr<MlirKernelEmitter> emitter_;
 };
 

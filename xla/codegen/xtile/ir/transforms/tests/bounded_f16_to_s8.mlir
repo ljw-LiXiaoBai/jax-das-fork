@@ -80,3 +80,48 @@ func.func @unsigned_result(%input: tensor<8xf16>) -> tensor<8xui8> {
   %converted = stablehlo.convert %clamped : (tensor<8xf16>) -> tensor<8xui8>
   return %converted : tensor<8xui8>
 }
+
+// ON-LABEL: func.func @asymmetric_f16_to_s8
+// ON: arith.maxnumf
+// ON: arith.minnumf
+// ON: arith.cmpf uno
+// ON-NOT: arith.cmpf ole
+// ON: arith.fptosi {{.*}} : tensor<8xf16> to tensor<8xi8>
+// OFF-LABEL: func.func @asymmetric_f16_to_s8
+// OFF: arith.cmpf ole
+func.func @asymmetric_f16_to_s8(%input: tensor<8xf16>) -> tensor<8xi8> {
+  %lower = arith.constant dense<-128.0> : tensor<8xf16>
+  %upper = arith.constant dense<127.0> : tensor<8xf16>
+  %lo = stablehlo.maximum %lower, %input : tensor<8xf16>
+  %clamped = stablehlo.minimum %lo, %upper : tensor<8xf16>
+  %converted = stablehlo.convert %clamped : (tensor<8xf16>) -> tensor<8xi8>
+  return %converted : tensor<8xi8>
+}
+
+// ON-LABEL: func.func @reversed_clamp_f16_to_s8
+// ON: arith.maxnumf
+// ON: arith.minnumf
+// ON: arith.cmpf uno
+// ON-NOT: arith.cmpf ole
+// ON: arith.fptosi {{.*}} : tensor<8xf16> to tensor<8xi8>
+// OFF-LABEL: func.func @reversed_clamp_f16_to_s8
+// OFF: arith.cmpf ole
+func.func @reversed_clamp_f16_to_s8(%input: tensor<8xf16>) -> tensor<8xi8> {
+  %lower = arith.constant dense<-128.0> : tensor<8xf16>
+  %upper = arith.constant dense<127.0> : tensor<8xf16>
+  %hi = stablehlo.minimum %input, %upper : tensor<8xf16>
+  %clamped = stablehlo.maximum %lower, %hi : tensor<8xf16>
+  %converted = stablehlo.convert %clamped : (tensor<8xf16>) -> tensor<8xi8>
+  return %converted : tensor<8xi8>
+}
+
+// FALLBACK-LABEL: func.func @out_of_range_f16_to_s8
+// FALLBACK: arith.cmpf ole
+func.func @out_of_range_f16_to_s8(%input: tensor<8xf16>) -> tensor<8xi8> {
+  %lower = arith.constant dense<-129.0> : tensor<8xf16>
+  %upper = arith.constant dense<127.0> : tensor<8xf16>
+  %lo = stablehlo.maximum %lower, %input : tensor<8xf16>
+  %clamped = stablehlo.minimum %lo, %upper : tensor<8xf16>
+  %converted = stablehlo.convert %clamped : (tensor<8xf16>) -> tensor<8xi8>
+  return %converted : tensor<8xi8>
+}

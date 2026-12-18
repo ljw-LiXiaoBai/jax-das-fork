@@ -124,12 +124,19 @@ bool HasInt8ClampBounds(const HloInstruction& clamp) {
 
 bool IsScalarReducer(const HloComputation& reducer, HloOpcode opcode,
                      PrimitiveType type) {
-  return reducer.instruction_count() == 3 &&
-         Match(reducer.root_instruction(),
-               m::Op()
-                   .WithOpcode(opcode)
-                   .WithOperand(0, m::Parameter(0))
-                   .WithOperand(1, m::Parameter(1))) &&
+  const bool commutative =
+      opcode == HloOpcode::kAdd || opcode == HloOpcode::kMaximum;
+  const HloInstruction* root = reducer.root_instruction();
+  const bool matched_operands =
+      Match(root, m::Op()
+                      .WithOpcode(opcode)
+                      .WithOperand(0, m::Parameter(0))
+                      .WithOperand(1, m::Parameter(1))) ||
+      (commutative && Match(root, m::Op()
+                                      .WithOpcode(opcode)
+                                      .WithOperand(0, m::Parameter(1))
+                                      .WithOperand(1, m::Parameter(0))));
+  return reducer.instruction_count() == 3 && matched_operands &&
          absl::c_all_of(reducer.instructions(), [&](const HloInstruction* i) {
            return HasPlainSemantics(*i) && HasShape(*i, type, {});
          });

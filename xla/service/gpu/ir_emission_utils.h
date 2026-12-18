@@ -120,6 +120,16 @@ bool AllowsGfx936TritonMof(
 bool LowersGfx936BoundedF16ToS8(
     const HloInstruction& fusion, const se::GpuComputeCapability& gpu_cc);
 
+inline bool AllowsVerifiedTritonMof(
+    const HloInstruction& fusion, const se::GpuComputeCapability& gpu_cc) {
+  return AllowsGfx936TritonMof(fusion, gpu_cc);
+}
+
+inline bool LowersBoundedF16ToS8(
+    const HloInstruction& fusion, const se::GpuComputeCapability& gpu_cc) {
+  return LowersGfx936BoundedF16ToS8(fusion, gpu_cc);
+}
+
 // Used for fusions that codegen a collective.
 inline constexpr absl::string_view kTritonCollectiveFusionKind =
     "__triton_collective";

@@ -240,5 +240,57 @@ TEST_F(FoldSharedReductionEpilogueTest, KeepsGroupNormMeanWithExtraReader) {
               IsOkAndHolds(false));
 }
 
+TEST_F(FoldSharedReductionEpilogueTest,
+       FoldsGroupNormWithCustomPositiveEpsilonAndRejectsNonPositive) {
+  auto make_device = [](const char* arch) {
+    stream_executor::DeviceDescription device;
+    device.set_gpu_compute_capability(stream_executor::GpuComputeCapability(
+        stream_executor::RocmComputeCapability{arch}));
+    device.set_threads_per_warp(64);
+    return device;
+  };
+
+  std::string custom_eps(kGroupNorm);
+  constexpr absl::string_view kOldEps = "eps = f32[] constant(1e-5)";
+  custom_eps.replace(custom_eps.find(kOldEps), kOldEps.size(),
+                     "eps = f32[] constant(1e-6)");
+  {
+    auto parsed = ParseAndReturnVerifiedModule(custom_eps);
+    ASSERT_THAT(parsed.status(), IsOk());
+    auto module = std::move(parsed).value();
+    EXPECT_THAT(FoldSharedReductionEpilogue(Gfx936()).Run(module.get()),
+                IsOkAndHolds(true));
+    EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+    const HloInstruction* root = module->entry_computation()->root_instruction();
+    bool saw_1e6 = false;
+    for (const HloInstruction* inst : root->fused_instructions()) {
+      if (inst->opcode() == HloOpcode::kConstant &&
+          inst->shape().element_type() == F32 &&
+          inst->literal().GetFirstElement<float>() == 1e-6f) {
+        saw_1e6 = true;
+      }
+    }
+    EXPECT_TRUE(saw_1e6);
+  }
+
+  {
+    auto parsed = ParseAndReturnVerifiedModule(custom_eps);
+    ASSERT_THAT(parsed.status(), IsOk());
+    EXPECT_THAT(FoldSharedReductionEpilogue(make_device("gfx938"))
+                    .Run(parsed->get()),
+                IsOkAndHolds(false));
+  }
+
+  for (absl::string_view bad_eps :
+       {"eps = f32[] constant(0)", "eps = f32[] constant(-1e-5)"}) {
+    std::string hlo(kGroupNorm);
+    hlo.replace(hlo.find(kOldEps), kOldEps.size(), bad_eps);
+    auto parsed = ParseAndReturnVerifiedModule(hlo);
+    ASSERT_THAT(parsed.status(), IsOk());
+    EXPECT_THAT(FoldSharedReductionEpilogue(Gfx936()).Run(parsed->get()),
+                IsOkAndHolds(false));
+  }
+}
+
 }  // namespace
 }  // namespace xla::gpu

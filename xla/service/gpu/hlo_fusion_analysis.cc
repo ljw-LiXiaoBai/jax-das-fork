@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
+#include "xla/service/gpu/rocm_optimization_profile.h"
 #include "xla/service/gpu/reduction_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -312,12 +313,13 @@ HloFusionAnalysis HloFusionAnalysis::Create(
       heroes.push_back(collective_hero.value());
     }
   } else {
-    const stream_executor::RocmComputeCapability* rocm =
-        device_info->gpu_compute_capability().rocm_compute_capability();
+    const bool enable_scaled_reduction =
+        GetRocmOptimizationProfile(device_info->gpu_compute_capability())
+            .policy.enable_scaled_reduction_epilogue_fold;
     for (auto root : roots) {
       HloInstructionAdaptor hero = FindNonTrivialHero(root);
       if (hero == root && roots.size() == 1 && backend_config.kind().empty() &&
-          rocm != nullptr && rocm->gfx_version() == "gfx936") {
+          enable_scaled_reduction) {
         hero = FindBf16ScaledReduction(root).value_or(hero);
       }
       heroes.push_back(hero);

@@ -83,10 +83,11 @@ bool MatchInverseRotation(HloInstruction* rotation) {
   HloInstruction* cosine = nullptr;
   HloInstruction* sine = nullptr;
   HloInstruction* paired = nullptr;
-  if (!Match(rotation, m::Subtract(m::Multiply(m::Convert(m::Parameter(0)),
-                                               RotaryCoefficient(&cosine, 1)),
-                                   m::Multiply(m::Convert(m::Op(&paired)),
-                                               RotaryCoefficient(&sine, 2)))) ||
+  if (!Match(rotation,
+             m::Subtract(m::MultiplyAnyOrder(m::Convert(m::Parameter(0)),
+                                             RotaryCoefficient(&cosine, 1)),
+                         m::MultiplyAnyOrder(m::Convert(m::Op(&paired)),
+                                             RotaryCoefficient(&sine, 2)))) ||
       !HasShape(*rotation, F32, {kRotaryTokens, kRotaryHeads, kRotaryWidth}) ||
       !absl::c_equal(cosine->dimensions(), std::array<int64_t, 2>{0, 2}) ||
       !absl::c_equal(sine->dimensions(), std::array<int64_t, 2>{0, 2})) {
@@ -170,7 +171,7 @@ HloComputation* MatchBf16RotaryQuantizer(HloInstruction& scale,
   HloInstruction* quant_values = nullptr;
   HloInstruction* divisor = nullptr;
   auto original_scale =
-      m::Multiply(m::Parameter(3), BroadcastedScalar(kRotaryScaleFactor))
+      m::MultiplyAnyOrder(m::Parameter(3), BroadcastedScalar(kRotaryScaleFactor))
           .WithShape(F32, {kRotaryTokens, kRotaryHeads});
   auto quotient =
       m::Divide(m::Op(&quant_values), m::Broadcast(&divisor, original_scale))
@@ -184,7 +185,7 @@ HloComputation* MatchBf16RotaryQuantizer(HloInstruction& scale,
       !absl::c_equal(divisor->dimensions(), std::array<int64_t, 2>{0, 1}) ||
       !MatchInverseRotation(quant_values) ||
       !Match(scale.fused_expression_root(),
-             m::Convert(m::Multiply(m::Parameter(0),
+             m::Convert(m::MultiplyAnyOrder(m::Parameter(0),
                                     BroadcastedScalar(kRotaryScaleFactor))))) {
     return nullptr;
   }
@@ -202,7 +203,7 @@ HloComputation* MatchDirectRotaryQuantizer(
       !IsPlainFusion(scale) || !IsPlainFusion(reduction) ||
       !IsPlainFusion(quantization) ||
       !Match(scale.fused_expression_root(),
-             m::Multiply(m::Parameter(0),
+             m::MultiplyAnyOrder(m::Parameter(0),
                          BroadcastedScalar(RotaryScaleFactor(type))))) {
     return nullptr;
   }
@@ -225,7 +226,7 @@ HloComputation* MatchDirectRotaryQuantizer(
   if (&scale_input == &reduction) {
     // Default fusion may inline scale multiplication into quantization; keep it equal to the returned scale.
     if (!Match(scale_value,
-               m::Multiply(scale_parameter,
+               m::MultiplyAnyOrder(scale_parameter,
                            BroadcastedScalar(RotaryScaleFactor(type)))) ||
         !HasShape(*scale_value, type, {kRotaryTokens, kRotaryHeads})) {
       return nullptr;
@@ -247,9 +248,10 @@ HloComputation* MatchDirectRotaryQuantizer(
     return m::Broadcast(broadcast, m::Bitcast(parameter(value)));
   };
   if (!Match(values,
-             m::Subtract(m::Multiply(parameter(&keys),
+             m::Subtract(
+                 m::MultiplyAnyOrder(parameter(&keys),
                                      coefficient(&cos, &cos_parameter)),
-                         m::Multiply(m::Op(&paired),
+                 m::MultiplyAnyOrder(m::Op(&paired),
                                      coefficient(&sin, &sin_parameter))))) {
     return nullptr;
   }
@@ -565,7 +567,7 @@ bool IsIndexerHalfSlice(const HloInstruction& slice, int64_t start) {
 }
 
 auto IndexerScale(HloInstruction** parameter, HloInstruction** factor) {
-  return m::Multiply(m::Bitcast(m::Parameter(parameter)),
+  return m::MultiplyAnyOrder(m::Bitcast(m::Parameter(parameter)),
                      m::Broadcast(m::Constant(factor)));
 }
 
@@ -614,12 +616,13 @@ HloInstruction* MatchIndexerQuantizer(const HloInstruction& scale,
   HloInstruction *keys = nullptr, *cos = nullptr, *sin = nullptr;
   HloInstruction *pair = nullptr, *high = nullptr, *low = nullptr;
   if (!Match(values,
-             m::Add(m::Multiply(m::Parameter(&keys), m::Parameter(&cos)),
-                    m::Multiply(
-                        m::Concatenate(
-                            &pair, m::Negate(m::Slice(&high, m::Parameter())),
-                            m::Slice(&low, m::Parameter())),
-                        m::Parameter(&sin)))) ||
+             m::AddAnyOrder(
+                 m::Multiply(m::Parameter(&keys), m::Parameter(&cos)),
+                 m::MultiplyAnyOrder(
+                     m::Concatenate(
+                         &pair, m::Negate(m::Slice(&high, m::Parameter())),
+                         m::Slice(&low, m::Parameter())),
+                     m::Parameter(&sin)))) ||
       pair->concatenate_dimension() != 2 || high->operand(0) != keys ||
       low->operand(0) != keys || !IsIndexerHalfSlice(*high, kRotaryHalf) ||
       !IsIndexerHalfSlice(*low, 0)) {

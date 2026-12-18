@@ -41,6 +41,7 @@ limitations under the License.
 #include "xla/service/gpu/launch_dimensions.h"
 #include "xla/shape.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/xla.pb.h"
 #include "xla/stream_executor/launch_dim.h"
 
 namespace xla::gpu {
@@ -104,6 +105,11 @@ class TritonFusion : public FusionInterface {
   // Encodes the lowering policy and effective launch configuration used by Emit.
   static std::string KernelCacheDiscriminator(
       const FusionBackendConfig& config);
+  static std::string KernelCacheDiscriminator(
+      const FusionBackendConfig& config,
+      absl::Span<const emitters::KernelArgument> kernel_arguments,
+      const se::GpuComputeCapability& gpu_cc,
+      const DebugOptions& debug_options);
 
   // Generates a Triton kernel for the given fusion into the provided LLVM
   // module, and returns the `TritonWrapperResult` corresponding to the

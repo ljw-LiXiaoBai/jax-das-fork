@@ -384,9 +384,10 @@ absl::StatusOr<bool> TryUseWideFp16Dequantization(
   HloInstruction* normalized = nullptr;
   HloInstruction* scale = nullptr;
   HloInstruction* scale_broadcast = nullptr;
-  if (!Match(root, m::Multiply(m::Op(&normalized),
-                               m::Broadcast(&scale_broadcast,
-                                            RowScaleParameter(&scale)))) ||
+  if (!Match(root,
+             m::MultiplyAnyOrder(
+                 m::Op(&normalized),
+                 m::Broadcast(&scale_broadcast, RowScaleParameter(&scale)))) ||
       !IsRowBroadcast(*scale_broadcast) ||
       !IsDenseRowScale(*scale, F16, root->shape().dimensions(0))) {
     return false;
@@ -411,7 +412,7 @@ absl::StatusOr<bool> TryUseWideFp16Dequantization(
     // Merge four-tile rows when the reciprocal is exclusive; keep standalone reciprocals for other wide rows.
     if (tiles_per_row < 4 || !folded ||
         !Match(quotient,
-               m::Convert(m::Multiply(
+               m::Convert(m::MultiplyAnyOrder(
                    m::Convert(m::Parameter(&input)),
                    m::Broadcast(&inv_broadcast, m::Parameter(&inv_scale))))) ||
         !ShapeUtil::Equal(input->shape(), root->shape()) ||
@@ -628,14 +629,16 @@ absl::StatusOr<bool> TryInlineBf16DequantizationRows(
   }
   HloInstruction* scale = nullptr;
   HloInstruction* broadcast = nullptr;
+  HloInstruction* normalized = nullptr;
   HloInstruction* clamp = nullptr;
   HloInstruction* compared = nullptr;
   HloInstruction* snapped = nullptr;
   if (!Match(body->root_instruction(),
-             m::Convert(m::Multiply(
-                 NormalizedBoundedRne(&clamp, &compared, &snapped),
+             m::Convert(m::MultiplyAnyOrder(
+                 m::Op(&normalized),
                  m::Broadcast(&broadcast,
                               m::Convert(RowScaleParameter(&scale)))))) ||
+      !Match(normalized, NormalizedBoundedRne(&clamp, &compared, &snapped)) ||
       clamp != compared || clamp->shape().element_type() != F32 ||
       !HasInt8ClampBounds(*clamp) || !IsDenseRowScale(*scale, BF16, rows) ||
       !IsRowBroadcast(*broadcast)) {
@@ -698,22 +701,25 @@ absl::StatusOr<bool> TryInlineBf16DequantizationRows(
   }
 
   HloInstruction* approx = nullptr;
-  HloInstruction* normalized =
-      body->root_instruction()->mutable_operand(0)->mutable_operand(0);
+  HloInstruction* grid_round = nullptr;
+  HloInstruction* grid_mul = nullptr;
   const bool hoisted_grid =
       precompute_root->operand_count() == 3 &&
-      Match(snapped, m::Multiply(m::RoundNearestEven(m::Multiply(
-                                     m::Op(&approx), BroadcastedScalar(2048))),
-                                 BroadcastedScalar(1.0f / 2048)));
+      Match(snapped,
+            m::MultiplyAnyOrder(
+                m::RoundNearestEven(
+                    &grid_round,
+                    m::MultiplyAnyOrder(&grid_mul, m::Op(&approx),
+                                        BroadcastedScalar(2048))),
+                BroadcastedScalar(1.0f / 2048)));
   if (hoisted_grid) {
     if (clamp->operand(1)->user_count() != 1 ||
         Int8Bound(clamp->operand(0)) != -127 ||
         Int8Bound(clamp->operand(2)) != 127 ||
         normalized->operand(0)->comparison_order() !=
             ComparisonOrder::kPartial ||
-        snapped->user_count() != 1 || snapped->operand(0)->user_count() != 1 ||
-        snapped->operand(0)->operand(0)->user_count() != 1 ||
-        approx->user_count() != 1 ||
+        snapped->user_count() != 1 || grid_round->user_count() != 1 ||
+        grid_mul->user_count() != 1 || approx->user_count() != 1 ||
         !MatchesHoistedBf16RowDivide(approx, fusion, input, producer,
                                      precompute_root, rows)) {
       return false;

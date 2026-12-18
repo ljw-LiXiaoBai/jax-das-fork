@@ -41,6 +41,7 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/service/compiler.h"
 #include "xla/service/hlo_cost_analysis.h"
+#include "xla/service/gpu/rocm_optimization_profile.h"
 #include "xla/service/layout_normalization.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
@@ -232,11 +233,10 @@ absl::Status FissionBackend::ApplyConfig(HloInstruction& instr,
 
 bool FissionBackend::IsGfx936Int8RocblasFission(
     const HloFusionInstruction& fusion) const {
-  const auto* rocm = target_config()
-                         .device_description.gpu_compute_capability()
-                         .rocm_compute_capability();
   return backend() == autotuner::Backend::ROCBLAS_FISSION &&
-         rocm != nullptr && rocm->gfx_version() == "gfx936" &&
+         GetRocmOptimizationProfile(
+             target_config().device_description.gpu_compute_capability())
+             .codegen.rocblas_int8_gemm_fission &&
          IsInt8GemmFissionCandidate(fusion);
 }
 

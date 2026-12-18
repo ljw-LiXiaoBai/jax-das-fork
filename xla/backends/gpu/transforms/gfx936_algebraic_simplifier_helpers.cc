@@ -19,8 +19,10 @@ limitations under the License.
 #include "xla/backends/gpu/transforms/gfx936_algebraic_simplifier_helpers.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "absl/algorithm/container.h"
 #include "absl/status/status.h"
@@ -35,6 +37,7 @@ limitations under the License.
 #include "xla/service/decision.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/cublas_cudnn.h"
+#include "xla/service/gpu/rocm_optimization_profile.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
@@ -376,21 +379,89 @@ absl::StatusOr<bool> FoldBoundedS8RoundTrip(HloInstruction* convert,
   if (narrows_to_bf16) {
     clamped = clamped->mutable_operand(0);
   }
-  auto bound = [](int value) {
-    return m::AnyOf<HloInstruction>(
-        m::Broadcast(m::ConstantScalar(value)),
-        m::Broadcast(m::Convert(m::ConstantScalar(value))),
-        m::Convert(m::Broadcast(m::ConstantScalar(value))));
+  auto get_int8_bound = [](const HloInstruction* value) -> std::optional<double> {
+    const HloInstruction* constant = nullptr;
+    if (!Match(value,
+               m::AnyOf<const HloInstruction>(
+                   m::Broadcast(m::ConstantScalar(&constant)),
+                   m::Broadcast(m::Convert(m::ConstantScalar(&constant))),
+                   m::Convert(m::Broadcast(m::ConstantScalar(&constant)))))) {
+      return std::nullopt;
+    }
+    const std::optional<double> v = constant->literal().GetAsDouble({});
+    if (!v.has_value() || !std::isfinite(*v) || std::trunc(*v) != *v ||
+        *v < -128.0 || *v > 127.0) {
+      return std::nullopt;
+    }
+    return v;
   };
-  if (!Match(clamped,
-             m::Clamp(bound(-127), m::RoundNearestEven(), bound(127))) ||
+  auto is_plain = [](const HloInstruction& instr) {
+    return !instr.HasControlDependencies() && !instr.has_sharding() &&
+           !instr.has_backend_config() &&
+           instr.frontend_attributes().map().empty();
+  };
+  std::optional<double> lo_bound;
+  std::optional<double> hi_bound;
+  bool is_sym_127_clamp = false;
+  if (clamped->opcode() == HloOpcode::kClamp &&
+      clamped->operand(1)->opcode() == HloOpcode::kRoundNearestEven) {
+    lo_bound = get_int8_bound(clamped->operand(0));
+    hi_bound = get_int8_bound(clamped->operand(2));
+    is_sym_127_clamp = lo_bound == -127.0 && hi_bound == 127.0;
+  } else if (clamped->opcode() == HloOpcode::kMinimum && is_plain(*clamped)) {
+    for (int hi_idx = 0; hi_idx < 2; ++hi_idx) {
+      std::optional<double> hi = get_int8_bound(clamped->operand(hi_idx));
+      const HloInstruction* inner = clamped->operand(1 - hi_idx);
+      if (!hi.has_value() || inner->opcode() != HloOpcode::kMaximum ||
+          inner->user_count() != 1 || !is_plain(*inner)) {
+        continue;
+      }
+      for (int lo_idx = 0; lo_idx < 2; ++lo_idx) {
+        std::optional<double> lo = get_int8_bound(inner->operand(lo_idx));
+        if (lo.has_value() && *lo <= *hi &&
+            inner->operand(1 - lo_idx)->opcode() ==
+                HloOpcode::kRoundNearestEven) {
+          lo_bound = lo;
+          hi_bound = hi;
+          break;
+        }
+      }
+      if (lo_bound.has_value()) {
+        break;
+      }
+    }
+  } else if (clamped->opcode() == HloOpcode::kMaximum && is_plain(*clamped)) {
+    for (int lo_idx = 0; lo_idx < 2; ++lo_idx) {
+      std::optional<double> lo = get_int8_bound(clamped->operand(lo_idx));
+      const HloInstruction* inner = clamped->operand(1 - lo_idx);
+      if (!lo.has_value() || inner->opcode() != HloOpcode::kMinimum ||
+          inner->user_count() != 1 || !is_plain(*inner)) {
+        continue;
+      }
+      for (int hi_idx = 0; hi_idx < 2; ++hi_idx) {
+        std::optional<double> hi = get_int8_bound(inner->operand(hi_idx));
+        if (hi.has_value() && *lo <= *hi &&
+            inner->operand(1 - hi_idx)->opcode() ==
+                HloOpcode::kRoundNearestEven) {
+          lo_bound = lo;
+          hi_bound = hi;
+          break;
+        }
+      }
+      if (lo_bound.has_value()) {
+        break;
+      }
+    }
+  }
+  if (!lo_bound.has_value() || !hi_bound.has_value() || *lo_bound > *hi_bound ||
       !ShapeUtil::Equal(clamped->shape(), convert->shape())) {
     return false;
   }
-  if (narrows_to_bf16 && clamped->user_count() == 1 &&
+  // Keep reciprocal and grid hoisting on the proven [-127,127] clamp path, not on [-128,127].
+  if (is_sym_127_clamp && narrows_to_bf16 && clamped->user_count() == 1 &&
       to_s8->operand(0)->user_count() == 1) {
     clamped = HoistRoundedBf16RowDivide(clamped);
-  } else if (IsF16RoundTripShape(clamped->shape(), 8192) &&
+  } else if (is_sym_127_clamp && IsF16RoundTripShape(clamped->shape(), 8192) &&
              clamped->user_count() == 1 && !clamped->HasControlDependencies() &&
              !clamped->operand(1)->HasControlDependencies()) {
     // 4096-squared already benefits from round-trip removal; hoisting reciprocals needs larger sizes to offset dispatch.
@@ -416,16 +487,13 @@ absl::StatusOr<bool> FoldBoundedS8RoundTrip(HloInstruction* convert,
   return true;
 }
 
-bool IsGfx936(const se::GpuComputeCapability& capability) {
-  const auto* rocm = capability.rocm_compute_capability();
-  return rocm != nullptr && rocm->gfx_version() == "gfx936";
-}
-
 }  // namespace
 
 std::unique_ptr<HloInstruction> TryCreateDirectDepthwiseFusion(
     HloInstruction* result, const se::GpuComputeCapability& capability) {
-  if (IsGfx936(capability) && ShouldUseDirectDepthwise(*result).IsAllowed()) {
+  if (GetRocmOptimizationProfile(capability)
+          .policy.enable_l2_direct_depthwise_3x3 &&
+      ShouldUseDirectDepthwise(*result).IsAllowed()) {
     return CreateDirectDepthwiseFusion(result, *result->operand(0));
   }
   return nullptr;
@@ -434,7 +502,8 @@ std::unique_ptr<HloInstruction> TryCreateDirectDepthwiseFusion(
 absl::StatusOr<bool> TryFoldBoundedS8RoundTrip(
     HloInstruction* convert, const se::GpuComputeCapability& capability,
     ReplaceInstruction replace) {
-  if (!IsGfx936(capability)) {
+  if (!GetRocmOptimizationProfile(capability)
+           .policy.enable_bounded_s8_roundtrip_fold) {
     return false;
   }
   const DebugOptions& options = convert->GetModule()->config().debug_options();

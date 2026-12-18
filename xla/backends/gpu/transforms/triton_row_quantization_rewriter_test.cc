@@ -2010,5 +2010,131 @@ TEST_F(TritonRowQuantizationRewriterTest, RejectsUnsafeRowAbsmaxTails) {
   }
 }
 
+TEST_F(TritonRowQuantizationRewriterTest,
+       FusesRmsWithCustomPositiveEpsilonAndPreservesLiteral) {
+  const std::string fp32_custom_eps =
+      absl::StrReplaceAll(kRmsScale, {{"constant(1e-6)", "constant(1e-5)"}});
+  ASSERT_NE(fp32_custom_eps, kRmsScale);
+  {
+    TF_ASSERT_OK_AND_ASSIGN(auto module,
+                            ParseAndRewrite(fp32_custom_eps, Config(), true));
+    bool saw_1e5 = false;
+    for (const HloComputation* comp : module->computations()) {
+      for (const HloInstruction* inst : comp->instructions()) {
+        if (inst->opcode() == HloOpcode::kConstant &&
+            inst->shape().element_type() == F32 &&
+            inst->literal().GetFirstElement<float>() == 1e-5f) {
+          saw_1e5 = true;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_1e5);
+  }
+  for (absl::string_view bad : {"constant(0)", "constant(-1e-5)"}) {
+    const std::string bad_fp32 =
+        absl::StrReplaceAll(kRmsScale, {{"constant(1e-6)", bad}});
+    EXPECT_THAT(ParseAndRewrite(bad_fp32, Config(), false), IsOk());
+  }
+
+  const std::string fp16_custom_eps = absl::StrReplaceAll(
+      kFp16RmsQuant, {{"constant(1.0133e-06)", "constant(1e-5)"}});
+  ASSERT_NE(fp16_custom_eps, kFp16RmsQuant);
+  {
+    TF_ASSERT_OK_AND_ASSIGN(auto module,
+                            ParseAndRewrite(fp16_custom_eps, Config(), true));
+    const auto* root = module->entry_computation()->root_instruction();
+    const auto* quant_gte = root->operand(0);
+    ASSERT_EQ(quant_gte->opcode(), HloOpcode::kGetTupleElement);
+    const auto* fusion = quant_gte->operand(0);
+    ASSERT_TRUE(fusion->IsCustomFusion());
+    bool saw_eps = false;
+    for (const HloInstruction* inst : fusion->fused_instructions()) {
+      if (inst->opcode() == HloOpcode::kConstant &&
+          inst->shape().element_type() == F16 &&
+          static_cast<float>(inst->literal().GetFirstElement<Eigen::half>()) ==
+              static_cast<float>(Eigen::half(1e-5f))) {
+        saw_eps = true;
+      }
+    }
+    EXPECT_TRUE(saw_eps);
+  }
+  const std::string fp16_zero_eps = absl::StrReplaceAll(
+      kFp16RmsQuant, {{"constant(1.0133e-06)", "constant(0)"}});
+  EXPECT_THAT(ParseAndRewrite(fp16_zero_eps, Config(), false), IsOk());
+}
+
+TEST_F(TritonRowQuantizationRewriterTest,
+       FusesCommutativeOperandsAndMultiOutputRootTuples) {
+  const std::string absmax_multi = absl::StrReplaceAll(
+      kRowAbsmaxF32,
+      {{"maximum(reduce_max.3, reduce_max.4)",
+        "maximum(reduce_max.4, reduce_max.3)"},
+       {"multiply(param_0.11, broadcast.1.1)",
+        "multiply(broadcast.1.1, param_0.11)"},
+       {"values = f32[128,128]{1,0} parameter(0)",
+        "values = f32[128,128]{1,0} parameter(0)\n"
+        "  extra_in = f32[128,128]{1,0} parameter(1)"},
+       {"ROOT tuple.1.0 = (s8[64,256]{1,0}, f32[64,1]{1,0}) "
+        "tuple(bitcast.3.0, bitcast.4.0)",
+        "extra_out = f32[128,128]{1,0} negate(extra_in)\n"
+        "  ROOT tuple.1.0 = (f32[128,128]{1,0}, s8[64,256]{1,0}, "
+        "f32[64,1]{1,0}) tuple(extra_out, bitcast.3.0, bitcast.4.0)"}});
+  ASSERT_NE(absmax_multi, kRowAbsmaxF32);
+  {
+    TF_ASSERT_OK_AND_ASSIGN(auto module,
+                            ParseAndRewrite(absmax_multi, Config(), true));
+    const auto* root = module->entry_computation()->root_instruction();
+    ASSERT_EQ(root->opcode(), HloOpcode::kTuple);
+    ASSERT_EQ(root->operand_count(), 3);
+    EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kNegate);
+    const auto* q = root->operand(1);
+    while (q->opcode() == HloOpcode::kBitcast) {
+      q = q->operand(0);
+    }
+    ASSERT_EQ(q->opcode(), HloOpcode::kGetTupleElement);
+    const auto* fusion = q->operand(0);
+    ASSERT_TRUE(fusion->IsCustomFusion());
+    const auto* scale = root->operand(2);
+    while (scale->opcode() == HloOpcode::kBitcast) {
+      scale = scale->operand(0);
+    }
+    ASSERT_EQ(scale->opcode(), HloOpcode::kGetTupleElement);
+    EXPECT_EQ(scale->operand(0), fusion);
+    EXPECT_THAT(RewriteAndVerify(module.get(), false), IsOk());
+  }
+
+  const std::string rms_multi = absl::StrReplaceAll(
+      kFp16RmsQuant,
+      {{"add(reduce_sum.3, reduce_sum.4)", "add(reduce_sum.4, reduce_sum.3)"},
+       {"add(convert_element_type.34, broadcast.36)",
+        "add(broadcast.36, convert_element_type.34)"},
+       {"add(convert_element_type.42, broadcast.44)",
+        "add(broadcast.44, convert_element_type.42)"},
+       {"ROOT tuple.1.0 = (s8[8192,4096]{1,0}, f16[8192,1]{1,0}) "
+        "tuple(quant, public_scale)",
+        "extra_out = f16[8192,4096]{1,0} negate(input)\n"
+        "  ROOT tuple.1.0 = (f16[8192,4096]{1,0}, f16[8192,1]{1,0}, "
+        "s8[8192,4096]{1,0}) tuple(extra_out, public_scale, quant)"}});
+  ASSERT_NE(rms_multi, kFp16RmsQuant);
+  {
+    TF_ASSERT_OK_AND_ASSIGN(auto module,
+                            ParseAndRewrite(rms_multi, Config(), true));
+    const auto* root = module->entry_computation()->root_instruction();
+    ASSERT_EQ(root->opcode(), HloOpcode::kTuple);
+    ASSERT_EQ(root->operand_count(), 3);
+    EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kNegate);
+    const auto* scale = root->operand(1);
+    while (scale->opcode() == HloOpcode::kBitcast) {
+      scale = scale->operand(0);
+    }
+    ASSERT_EQ(scale->opcode(), HloOpcode::kGetTupleElement);
+    const auto* quant = root->operand(2);
+    ASSERT_EQ(quant->opcode(), HloOpcode::kGetTupleElement);
+    EXPECT_EQ(scale->operand(0), quant->operand(0));
+    EXPECT_TRUE(quant->operand(0)->IsCustomFusion());
+    EXPECT_THAT(RewriteAndVerify(module.get(), false), IsOk());
+  }
+}
+
 }  // namespace
 }  // namespace xla::gpu

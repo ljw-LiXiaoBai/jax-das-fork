@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu/launch_dimensions.h"
+#include "xla/service/gpu/rocm_optimization_profile.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
 
@@ -203,9 +204,10 @@ void ApplyGfx936QuantizationHints(const FusionBackendConfig& config,
   if (!rms && !config.is_wide_bf16_packed_dequantization()) {
     return;
   }
-  const auto* rocm = device.gpu_compute_capability().rocm_compute_capability();
+  const auto& codegen =
+      GetRocmOptimizationProfile(device.gpu_compute_capability()).codegen;
   const auto& args = arguments.args();
-  if (rocm == nullptr || rocm->gfx_version() != "gfx936" ||
+  if (codegen.raw_buffer_flavor != AmdgpuRawBufferFlavor::kGfx9LegacyGlcSlc ||
       device.threads_per_warp() != 64 || config.kind() != kTritonFusionKind ||
       args.size() != (rms ? 4 : 3) || kernel.arg_size() != args.size() ||
       args.back().aliased()) {

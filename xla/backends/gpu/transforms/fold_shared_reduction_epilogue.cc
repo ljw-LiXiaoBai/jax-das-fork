@@ -19,8 +19,10 @@ limitations under the License.
 #include "xla/backends/gpu/transforms/fold_shared_reduction_epilogue.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
@@ -34,6 +36,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/literal.h"
 #include "xla/service/gpu/hlo_fusion_analysis.h"
+#include "xla/service/gpu/rocm_optimization_profile.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
@@ -250,12 +253,19 @@ absl::StatusOr<bool> TryFoldGroupNorm(HloInstruction* output,
       continue;
     }
     const HloInstruction* root = operand->fused_expression_root();
+    const HloInstruction* eps = nullptr;
     if (Match(root, ScaleGroupSum())) {
       mean = operand;
-    } else if (Match(root, m::Rsqrt(m::AddAnyOrder(
-                               ScaleGroupSum(),
-                               m::Broadcast(m::ConstantScalar(1.0e-5f)))))) {
-      inverse_stddev = operand;
+    } else if (Match(root,
+                     m::Rsqrt(m::AddAnyOrder(
+                         ScaleGroupSum(),
+                         m::Broadcast(
+                             m::ConstantScalar(&eps).WithShape(F32, {})))))) {
+      const std::optional<double> eps_value = eps->literal().GetAsDouble({});
+      if (eps_value.has_value() && std::isfinite(*eps_value) &&
+          *eps_value > 0.0) {
+        inverse_stddev = operand;
+      }
     }
   }
   if (mean == nullptr || inverse_stddev == nullptr || mean->user_count() != 2 ||
@@ -309,9 +319,10 @@ absl::StatusOr<bool> TryFoldGroupNorm(HloInstruction* output,
 absl::StatusOr<bool> FoldSharedReductionEpilogue::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  const auto* rocm =
-      device_info_.gpu_compute_capability().rocm_compute_capability();
-  if (rocm == nullptr || rocm->gfx_version() != "gfx936" ||
+  const auto& policy =
+      GetRocmOptimizationProfile(device_info_.gpu_compute_capability()).policy;
+  if ((!policy.enable_scaled_reduction_epilogue_fold &&
+       !policy.enable_group_norm_epilogue_fold) ||
       module->has_schedule()) {
     return false;
   }
@@ -320,11 +331,15 @@ absl::StatusOr<bool> FoldSharedReductionEpilogue::RunImpl(
        module->MakeNonfusionComputations(execution_threads)) {
     for (HloInstruction* instruction :
          computation->MakeInstructionPostOrder()) {
-      ABSL_ASSIGN_OR_RETURN(bool folded, TryFold(instruction, device_info_));
-      changed |= folded;
-      ABSL_ASSIGN_OR_RETURN(bool group_norm,
-                            TryFoldGroupNorm(instruction, device_info_));
-      changed |= group_norm;
+      if (policy.enable_scaled_reduction_epilogue_fold) {
+        ABSL_ASSIGN_OR_RETURN(bool folded, TryFold(instruction, device_info_));
+        changed |= folded;
+      }
+      if (policy.enable_group_norm_epilogue_fold) {
+        ABSL_ASSIGN_OR_RETURN(bool group_norm,
+                              TryFoldGroupNorm(instruction, device_info_));
+        changed |= group_norm;
+      }
     }
   }
   return changed;

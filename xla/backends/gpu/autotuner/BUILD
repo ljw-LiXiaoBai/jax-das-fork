@@ -833,6 +833,7 @@ cc_library(
         "//xla/service:compiler",
         "//xla/service:hlo_cost_analysis",
         "//xla/service:layout_normalization",
+        "//xla/service/gpu:rocm_optimization_profile",
         "//xla/stream_executor:stream_executor_h",
         "//xla/tools:hlo_decomposer_lib",
         "@com_google_absl//absl/container:flat_hash_map",

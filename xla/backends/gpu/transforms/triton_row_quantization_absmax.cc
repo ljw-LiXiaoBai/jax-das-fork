@@ -99,16 +99,9 @@ bool IsPlainNativeRowFusion(const I& fusion) {
   return backend->ByteSizeLong() == 0;
 }
 
-absl::StatusOr<bool> TryFuseRowAbsmaxQuantization(
-    HloComputation& parent, const se::DeviceDescription& device,
-    mlir::MLIRContext* context) {
-  I* root = parent.root_instruction();
-  if (root->opcode() != HloOpcode::kTuple || root->operand_count() != 2 ||
-      !HasPlainSemantics(*root)) {
-    return false;
-  }
-  I* public_q = root->mutable_operand(0);
-  I* public_scale = root->mutable_operand(1);
+absl::StatusOr<bool> TryFuseRowAbsmaxPair(
+    HloComputation& parent, I* public_q, I* public_scale,
+    const se::DeviceDescription& device, mlir::MLIRContext* context) {
   if (!IsColumnContiguousMatrix(public_q->shape()) ||
       public_q->shape().element_type() != S8) {
     return false;
@@ -199,8 +192,8 @@ absl::StatusOr<bool> TryFuseRowAbsmaxQuantization(
   I* scale_root = scale->fused_expression_root();
   I* raw_scale = nullptr;
   const float scale_factor = RotaryScaleFactor(type);
-  auto multiply =
-      m::Multiply(&raw_scale, m::Parameter(0), BroadcastedScalar(scale_factor));
+  auto multiply = m::MultiplyAnyOrder(&raw_scale, m::Parameter(0),
+                                      BroadcastedScalar(scale_factor));
   if (!(narrow_scale ? Match(scale_root, m::Convert(multiply))
                      : Match(scale_root, multiply)) ||
       !HasShape(*raw_scale, arithmetic, {rows})) {
@@ -359,6 +352,43 @@ absl::StatusOr<bool> TryFuseRowAbsmaxQuantization(
   ABSL_RETURN_IF_ERROR(module->RemoveEmbeddedComputation(old_scale));
   ABSL_RETURN_IF_ERROR(module->RemoveEmbeddedComputation(old_reduce));
   return true;
+}
+
+absl::StatusOr<bool> TryFuseRowAbsmaxQuantization(
+    HloComputation& parent, const se::DeviceDescription& device,
+    mlir::MLIRContext* context) {
+  I* root = parent.root_instruction();
+  if (root->opcode() != HloOpcode::kTuple || root->operand_count() < 2 ||
+      !HasPlainSemantics(*root)) {
+    return false;
+  }
+  bool changed = false;
+  // Support arbitrary q/scale tuple slots with unrelated outputs; replace only an exclusive (q, scale) chain.
+  for (int64_t q_idx = 0; q_idx < root->operand_count(); ++q_idx) {
+    I* public_q = root->mutable_operand(q_idx);
+    if (!IsColumnContiguousMatrix(public_q->shape()) ||
+        public_q->shape().element_type() != S8 ||
+        absl::c_count(root->operands(), public_q) != 1) {
+      continue;
+    }
+    for (int64_t s_idx = 0; s_idx < root->operand_count(); ++s_idx) {
+      if (s_idx == q_idx) {
+        continue;
+      }
+      I* public_scale = root->mutable_operand(s_idx);
+      if (absl::c_count(root->operands(), public_scale) != 1) {
+        continue;
+      }
+      ABSL_ASSIGN_OR_RETURN(
+          bool fused,
+          TryFuseRowAbsmaxPair(parent, public_q, public_scale, device, context));
+      if (fused) {
+        changed = true;
+        break;
+      }
+    }
+  }
+  return changed;
 }
 
 }  // namespace xla::gpu::row_quantization

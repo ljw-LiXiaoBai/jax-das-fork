@@ -50,9 +50,9 @@ def StablehloLowerToArithPass : Pass<"stablehlo-lower-to-arith"> {
   }];
   let options = [
     Option<"lower_bounded_f16_to_s8", "lower-bounded-f16-to-s8", "bool",
-           "false", "Use a direct signed conversion for F16 or integral F32 narrowed to BF16, clamped to [-127, 127].">,
+           "false", "Use a direct signed conversion for F16 or integral F32 narrowed to BF16, clamped within [-128, 127].">,
     Option<"lower_bounded_f32_to_s8", "lower-bounded-f32-to-s8", "bool",
-           "false", "Use a direct signed conversion for rounded F32 clamped to [-127, 127].">,
+           "false", "Use a direct signed conversion for rounded F32 clamped within [-128, 127].">,
   ];
   let dependentDialects = [
     "mlir::arith::ArithDialect",

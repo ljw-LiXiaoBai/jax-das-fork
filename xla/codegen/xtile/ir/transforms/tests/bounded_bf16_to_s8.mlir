@@ -53,3 +53,61 @@ func.func @fractional(%x: tensor<8xf32>) -> tensor<8xi8> {
   %q = stablehlo.convert %narrow : (tensor<8xbf16>) -> tensor<8xi8>
   return %q : tensor<8xi8>
 }
+
+// ON-LABEL: func.func @asymmetric_bf16_to_s8
+// ON: %[[ROUND:.*]] = math.roundeven
+// ON: arith.maxnumf %[[ROUND]], %{{.*}}
+// ON: arith.minnumf
+// ON: arith.cmpf uno
+// ON: arith.fptosi {{.*}} : tensor<8xf32> to tensor<8xi8>
+// OFF-LABEL: func.func @asymmetric_bf16_to_s8
+// OFF: arith.truncf {{.*}} : tensor<8xf32> to tensor<8xbf16>
+// OFF: arith.cmpf ole
+func.func @asymmetric_bf16_to_s8(%x: tensor<8xf32>) -> tensor<8xi8> {
+  %round = math.roundeven %x : tensor<8xf32>
+  %lo = arith.constant dense<-128.0> : tensor<8xbf16>
+  %hi = arith.constant dense<127.0> : tensor<8xbf16>
+  %lower = stablehlo.convert %lo : (tensor<8xbf16>) -> tensor<8xf32>
+  %upper = stablehlo.convert %hi : (tensor<8xbf16>) -> tensor<8xf32>
+  %max = stablehlo.maximum %lower, %round : tensor<8xf32>
+  %min = stablehlo.minimum %max, %upper : tensor<8xf32>
+  %narrow = stablehlo.convert %min : (tensor<8xf32>) -> tensor<8xbf16>
+  %q = stablehlo.convert %narrow : (tensor<8xbf16>) -> tensor<8xi8>
+  return %q : tensor<8xi8>
+}
+
+// ON-LABEL: func.func @reversed_clamp_bf16_to_s8
+// ON: %[[ROUND:.*]] = math.roundeven
+// ON: arith.maxnumf %[[ROUND]], %{{.*}}
+// ON: arith.minnumf
+// ON: arith.cmpf uno
+// ON: arith.fptosi {{.*}} : tensor<8xf32> to tensor<8xi8>
+// OFF-LABEL: func.func @reversed_clamp_bf16_to_s8
+// OFF: arith.truncf {{.*}} : tensor<8xf32> to tensor<8xbf16>
+// OFF: arith.cmpf ole
+func.func @reversed_clamp_bf16_to_s8(%x: tensor<8xf32>) -> tensor<8xi8> {
+  %round = math.roundeven %x : tensor<8xf32>
+  %lo = arith.constant dense<-128.0> : tensor<8xbf16>
+  %hi = arith.constant dense<127.0> : tensor<8xbf16>
+  %lower = stablehlo.convert %lo : (tensor<8xbf16>) -> tensor<8xf32>
+  %upper = stablehlo.convert %hi : (tensor<8xbf16>) -> tensor<8xf32>
+  %min = stablehlo.minimum %round, %upper : tensor<8xf32>
+  %max = stablehlo.maximum %lower, %min : tensor<8xf32>
+  %narrow = stablehlo.convert %max : (tensor<8xf32>) -> tensor<8xbf16>
+  %q = stablehlo.convert %narrow : (tensor<8xbf16>) -> tensor<8xi8>
+  return %q : tensor<8xi8>
+}
+
+// FALLBACK-LABEL: func.func @out_of_range_bf16_to_s8
+// FALLBACK: arith.truncf {{.*}} : tensor<8xf32> to tensor<8xbf16>
+// FALLBACK: arith.cmpf ole
+func.func @out_of_range_bf16_to_s8(%x: tensor<8xf32>) -> tensor<8xi8> {
+  %round = math.roundeven %x : tensor<8xf32>
+  %lo = arith.constant dense<-129.0> : tensor<8xf32>
+  %hi = arith.constant dense<127.0> : tensor<8xf32>
+  %max = stablehlo.maximum %lo, %round : tensor<8xf32>
+  %min = stablehlo.minimum %max, %hi : tensor<8xf32>
+  %narrow = stablehlo.convert %min : (tensor<8xf32>) -> tensor<8xbf16>
+  %q = stablehlo.convert %narrow : (tensor<8xbf16>) -> tensor<8xi8>
+  return %q : tensor<8xi8>
+}

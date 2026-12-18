@@ -17,6 +17,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cmath>
 #include <optional>
 #include <utility>
 
@@ -409,7 +410,7 @@ absl::StatusOr<Value> LowerConvert(ImplicitLocOpBuilder& builder, Location loc,
 
 namespace {
 
-bool IsSplatValue(Value value, double bound) {
+std::optional<double> GetInt8SplatBound(Value value) {
   for (int i = 0; i < 2; ++i) {
     if (auto broadcast =
             value.getDefiningOp<mlir::stablehlo::BroadcastInDimOp>()) {
@@ -418,7 +419,7 @@ bool IsSplatValue(Value value, double bound) {
                    value.getDefiningOp<mlir::stablehlo::ConvertOp>()) {
       if (!getElementTypeOrSelf(convert.getOperand().getType()).isBF16() ||
           !getElementTypeOrSelf(convert.getType()).isF32()) {
-        return false;
+        return std::nullopt;
       }
       value = convert.getOperand();
     } else {
@@ -426,9 +427,71 @@ bool IsSplatValue(Value value, double bound) {
     }
   }
   mlir::DenseFPElementsAttr literal;
-  return mlir::matchPattern(value, mlir::m_Constant(&literal)) &&
-         literal.isSplat() &&
-         literal.getSplatValue<mlir::APFloat>().convertToDouble() == bound;
+  if (!mlir::matchPattern(value, mlir::m_Constant(&literal)) ||
+      !literal.isSplat()) {
+    return std::nullopt;
+  }
+  const double v = literal.getSplatValue<mlir::APFloat>().convertToDouble();
+  if (!std::isfinite(v) || std::trunc(v) != v || v < -128.0 || v > 127.0) {
+    return std::nullopt;
+  }
+  return v;
+}
+
+bool MatchBoundedClampTree(Value bounded, Value& input, Value& lower,
+                           Value& upper) {
+  auto match_min_over_max = [&](mlir::stablehlo::MinOp min) -> bool {
+    if (!min || !min->hasOneUse()) {
+      return false;
+    }
+    for (int hi_idx = 0; hi_idx < 2; ++hi_idx) {
+      Value hi_val = min->getOperand(hi_idx);
+      std::optional<double> hi = GetInt8SplatBound(hi_val);
+      auto max =
+          min->getOperand(1 - hi_idx).getDefiningOp<mlir::stablehlo::MaxOp>();
+      if (!hi.has_value() || !max || !max->hasOneUse()) {
+        continue;
+      }
+      for (int lo_idx = 0; lo_idx < 2; ++lo_idx) {
+        Value lo_val = max->getOperand(lo_idx);
+        std::optional<double> lo = GetInt8SplatBound(lo_val);
+        if (lo.has_value() && *lo <= *hi) {
+          lower = lo_val;
+          upper = hi_val;
+          input = max->getOperand(1 - lo_idx);
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  auto match_max_over_min = [&](mlir::stablehlo::MaxOp max) -> bool {
+    if (!max || !max->hasOneUse()) {
+      return false;
+    }
+    for (int lo_idx = 0; lo_idx < 2; ++lo_idx) {
+      Value lo_val = max->getOperand(lo_idx);
+      std::optional<double> lo = GetInt8SplatBound(lo_val);
+      auto min =
+          max->getOperand(1 - lo_idx).getDefiningOp<mlir::stablehlo::MinOp>();
+      if (!lo.has_value() || !min || !min->hasOneUse()) {
+        continue;
+      }
+      for (int hi_idx = 0; hi_idx < 2; ++hi_idx) {
+        Value hi_val = min->getOperand(hi_idx);
+        std::optional<double> hi = GetInt8SplatBound(hi_val);
+        if (hi.has_value() && *lo <= *hi) {
+          lower = lo_val;
+          upper = hi_val;
+          input = min->getOperand(1 - hi_idx);
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  return match_min_over_max(bounded.getDefiningOp<mlir::stablehlo::MinOp>()) ||
+         match_max_over_min(bounded.getDefiningOp<mlir::stablehlo::MaxOp>());
 }
 
 void LowerBoundedFloatToS8(mlir::stablehlo::ConvertOp convert,
@@ -456,18 +519,10 @@ void LowerBoundedFloatToS8(mlir::stablehlo::ConvertOp convert,
     return;
   }
 
-  auto min = bounded.getDefiningOp<mlir::stablehlo::MinOp>();
-  if (!min || !min->hasOneUse()) {
-    return;
-  }
-  Value upper = min.getRhs();
-  auto max = min.getLhs().getDefiningOp<mlir::stablehlo::MaxOp>();
-  if (!max || !max->hasOneUse() || !IsSplatValue(upper, 127.0)) {
-    return;
-  }
-  Value lower = max.getLhs();
-  Value input = max.getRhs();
-  if (!IsSplatValue(lower, -127.0)) {
+  Value input;
+  Value lower;
+  Value upper;
+  if (!MatchBoundedClampTree(bounded, input, lower, upper)) {
     return;
   }
   // Limit BF16 narrowing elision and direct F32 quantization to RNE-rounded integer paths.

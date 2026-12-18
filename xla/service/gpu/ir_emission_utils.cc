@@ -61,6 +61,7 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/gpu/backend_configs.pb.h"
+#include "xla/service/gpu/rocm_optimization_profile.h"
 #include "xla/service/gpu/target_util.h"
 #include "xla/service/matmul_indexing_utils.h"
 #include "xla/shape.h"
@@ -171,13 +172,11 @@ bool IsWideFp32RowDequantization(const HloInstruction& fusion) {
 
 namespace {
 
-bool HasGfx936TritonMofCapability(
-    const HloInstruction& fusion, const se::GpuComputeCapability& gpu_cc,
+bool HasVerifiedTritonMofCapability(
+    const HloInstruction& fusion, bool feature_enabled,
     bool (FusionBackendConfig::*capability)() const) {
-  const auto* rocm = gpu_cc.rocm_compute_capability();
-  if (rocm == nullptr || rocm->gfx_version() != "gfx936" ||
-      !fusion.IsCustomFusion() || !fusion.IsMultiOutputFusion() ||
-      !fusion.has_backend_config()) {
+  if (!feature_enabled || !fusion.IsCustomFusion() ||
+      !fusion.IsMultiOutputFusion() || !fusion.has_backend_config()) {
     return false;
   }
   auto backend = fusion.backend_config<GpuBackendConfig>();
@@ -191,14 +190,17 @@ bool HasGfx936TritonMofCapability(
 
 bool AllowsGfx936TritonMof(
     const HloInstruction& fusion, const se::GpuComputeCapability& gpu_cc) {
-  return HasGfx936TritonMofCapability(
-      fusion, gpu_cc, &FusionBackendConfig::allow_gfx936_triton_mof);
+  return HasVerifiedTritonMofCapability(
+      fusion, GetRocmOptimizationProfile(gpu_cc).codegen.triton_verified_mof,
+      &FusionBackendConfig::allow_gfx936_triton_mof);
 }
 
 bool LowersGfx936BoundedF16ToS8(
     const HloInstruction& fusion, const se::GpuComputeCapability& gpu_cc) {
-  return HasGfx936TritonMofCapability(
-      fusion, gpu_cc, &FusionBackendConfig::lower_bounded_f16_to_s8);
+  return HasVerifiedTritonMofCapability(
+      fusion,
+      GetRocmOptimizationProfile(gpu_cc).codegen.bounded_f16_bf16_to_s8_arith,
+      &FusionBackendConfig::lower_bounded_f16_to_s8);
 }
 
 bool IsGpublasLtSupportedGroupedMatMul(const HloInstruction& instr) {

@@ -72,6 +72,7 @@ limitations under the License.
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/gpu_fusible.h"
 #include "xla/service/gpu/ir_emission_utils.h"
+#include "xla/service/gpu/rocm_optimization_profile.h"
 #include "xla/service/gpu/matmul_utils.h"
 #include "xla/service/gpu/triton_fusion_analysis.h"
 #include "xla/service/gpu/triton_tiling_propagation.h"
@@ -594,9 +595,9 @@ std::optional<HlosAndRequirements> FuseScaledInt8DotAccumulate(
     const se::GpuComputeCapability& gpu_version, const FusionContext& context,
     HloComputation::Builder& builder,
     std::vector<HloInstruction*>& fusion_params) {
-  const auto* rocm = gpu_version.rocm_compute_capability();
   const Shape& shape = dot.shape();
-  if (rocm == nullptr || rocm->gfx_version() != "gfx936" ||
+  if (!GetRocmOptimizationProfile(gpu_version)
+           .codegen.strict_int8_gemm_carry_epilogue ||
       shape.element_type() != S32 || !shape.is_static() ||
       shape.dimensions().size() != 2 ||
       dot.operand(0)->shape().element_type() != S8 ||
@@ -619,16 +620,55 @@ std::optional<HlosAndRequirements> FuseScaledInt8DotAccumulate(
     }
     return instruction.users()[0];
   };
+  auto is_1d_scale_broadcast = [&](const HloInstruction* broadcast) {
+    return broadcast->opcode() == HloOpcode::kBroadcast &&
+           broadcast->user_count() == 1 && pure(*broadcast) &&
+           broadcast->dimensions().size() == 1 &&
+           broadcast->operand(0)->shape().dimensions().size() == 1;
+  };
 
   HloInstruction* convert = sole_user(dot, HloOpcode::kConvert);
   if (convert == nullptr ||
       convert->shape() != ShapeUtil::ChangeElementType(shape, F32)) {
     return std::nullopt;
   }
-  HloInstruction* scaled = sole_user(*convert, HloOpcode::kMultiply);
-  if (scaled == nullptr || scaled->shape() != convert->shape()) {
+  HloInstruction* first_mul = sole_user(*convert, HloOpcode::kMultiply);
+  if (first_mul == nullptr || first_mul->shape() != convert->shape()) {
     return std::nullopt;
   }
+  const int convert_index = first_mul->operand_index(convert);
+  HloInstruction* first_other = first_mul->mutable_operand(1 - convert_index);
+
+  HloInstruction* outer_scale = nullptr;
+  HloInstruction* second_mul = nullptr;
+  HloInstruction* scaled = nullptr;
+  HloInstruction* left_scale0 = nullptr;
+  HloInstruction* left_scale1 = nullptr;
+  if (first_other->opcode() == HloOpcode::kMultiply &&
+      first_other->shape() == convert->shape() &&
+      first_other->user_count() == 1 && pure(*first_other)) {
+    // Right-associative: F32(dot) * (row_scale * col_scale).
+    outer_scale = first_other;
+    scaled = first_mul;
+  } else if (is_1d_scale_broadcast(first_other)) {
+    // Left-associative: (F32(dot) * s0) * s1.
+    second_mul = sole_user(*first_mul, HloOpcode::kMultiply);
+    if (second_mul == nullptr || second_mul->shape() != convert->shape()) {
+      return std::nullopt;
+    }
+    const int first_mul_index = second_mul->operand_index(first_mul);
+    HloInstruction* second_other =
+        second_mul->mutable_operand(1 - first_mul_index);
+    if (!is_1d_scale_broadcast(second_other)) {
+      return std::nullopt;
+    }
+    left_scale0 = first_other;
+    left_scale1 = second_other;
+    scaled = second_mul;
+  } else {
+    return std::nullopt;
+  }
+
   HloInstruction* add = sole_user(*scaled, HloOpcode::kAdd);
   if (add == nullptr || add->shape() != convert->shape()) {
     return std::nullopt;
@@ -652,16 +692,10 @@ std::optional<HlosAndRequirements> FuseScaledInt8DotAccumulate(
     return std::nullopt;
   }
 
-  const int convert_index = scaled->operand_index(convert);
-  HloInstruction* outer_scale = scaled->mutable_operand(1 - convert_index);
-  if (outer_scale->opcode() != HloOpcode::kMultiply ||
-      outer_scale->shape() != convert->shape() ||
-      outer_scale->user_count() != 1 || !pure(*outer_scale)) {
-    return std::nullopt;
-  }
   const DimensionOrder& output_order = context.dim_orders().at(&dot);
   DotRequirements requirements = context.requirements();
-  for (const HloInstruction* instruction : {convert, scaled, add}) {
+  auto propagate_same_order = [&](const HloInstruction* instruction)
+      -> std::optional<DimOrdersAndReqs> {
     auto propagated = GetOperandDimOrdersAndCombinedReqs(
         *instruction, output_order, context.dot_properties(), gpu_version,
         requirements);
@@ -669,30 +703,56 @@ std::optional<HlosAndRequirements> FuseScaledInt8DotAccumulate(
       return std::nullopt;
     }
     requirements = propagated->requirements;
-  }
-  auto orders = GetOperandDimOrdersAndCombinedReqs(
-      *outer_scale, output_order, context.dot_properties(), gpu_version,
-      requirements);
-  if (!orders) {
+    return propagated;
+  };
+
+  if (!propagate_same_order(convert) || !propagate_same_order(add)) {
     return std::nullopt;
   }
-  requirements = orders->requirements;
+
   std::array<bool, 2> axes = {};
-  for (const HloInstruction* broadcast : outer_scale->operands()) {
-    if (broadcast->opcode() != HloOpcode::kBroadcast ||
-        broadcast->user_count() != 1 || !pure(*broadcast) ||
-        broadcast->dimensions().size() != 1 ||
-        broadcast->operand(0)->shape().dimensions().size() != 1) {
-      return std::nullopt;
+  auto check_and_propagate_broadcast = [&](const HloInstruction* broadcast,
+                                           const DimensionOrder& order) {
+    if (!is_1d_scale_broadcast(broadcast)) {
+      return false;
     }
     auto propagated = GetOperandDimOrdersAndCombinedReqs(
-        *broadcast, orders->dim_orders.at(broadcast), context.dot_properties(),
-        gpu_version, requirements);
+        *broadcast, order, context.dot_properties(), gpu_version, requirements);
     if (!propagated) {
-      return std::nullopt;
+      return false;
     }
     requirements = propagated->requirements;
     axes[broadcast->dimensions(0)] = true;
+    return true;
+  };
+
+  if (outer_scale != nullptr) {
+    if (!propagate_same_order(first_mul)) {
+      return std::nullopt;
+    }
+    auto orders = propagate_same_order(outer_scale);
+    if (!orders) {
+      return std::nullopt;
+    }
+    for (const HloInstruction* broadcast : outer_scale->operands()) {
+      if (!check_and_propagate_broadcast(broadcast,
+                                         orders->dim_orders.at(broadcast))) {
+        return std::nullopt;
+      }
+    }
+  } else {
+    auto first_orders = propagate_same_order(first_mul);
+    if (!first_orders ||
+        !check_and_propagate_broadcast(
+            left_scale0, first_orders->dim_orders.at(left_scale0))) {
+      return std::nullopt;
+    }
+    auto second_orders = propagate_same_order(second_mul);
+    if (!second_orders ||
+        !check_and_propagate_broadcast(
+            left_scale1, second_orders->dim_orders.at(left_scale1))) {
+      return std::nullopt;
+    }
   }
   if (!axes[0] || !axes[1]) {
     return std::nullopt;
@@ -708,15 +768,33 @@ std::optional<HlosAndRequirements> FuseScaledInt8DotAccumulate(
     return builder.AddInstruction(
         original->CloneWithNewOperands(original->shape(), operands));
   };
-  HloInstruction::InstructionVector scales;
-  for (HloInstruction* broadcast : outer_scale->operands()) {
-    scales.push_back(clone(broadcast, {bind(broadcast->mutable_operand(0))}));
+
+  HloInstruction* cloned_scaled = nullptr;
+  if (outer_scale != nullptr) {
+    HloInstruction::InstructionVector scales;
+    for (HloInstruction* broadcast : outer_scale->operands()) {
+      scales.push_back(clone(broadcast, {bind(broadcast->mutable_operand(0))}));
+    }
+    HloInstruction::InstructionVector factors(2);
+    factors[convert_index] = clone(convert, {&fused_dot});
+    factors[1 - convert_index] = clone(outer_scale, std::move(scales));
+    cloned_scaled = clone(first_mul, std::move(factors));
+  } else {
+    HloInstruction::InstructionVector first_factors(2);
+    first_factors[convert_index] = clone(convert, {&fused_dot});
+    first_factors[1 - convert_index] =
+        clone(left_scale0, {bind(left_scale0->mutable_operand(0))});
+    HloInstruction* cloned_first = clone(first_mul, std::move(first_factors));
+    const int first_mul_index = second_mul->operand_index(first_mul);
+    HloInstruction::InstructionVector second_factors(2);
+    second_factors[first_mul_index] = cloned_first;
+    second_factors[1 - first_mul_index] =
+        clone(left_scale1, {bind(left_scale1->mutable_operand(0))});
+    cloned_scaled = clone(second_mul, std::move(second_factors));
   }
-  HloInstruction::InstructionVector factors(2);
-  factors[convert_index] = clone(convert, {&fused_dot});
-  factors[1 - convert_index] = clone(outer_scale, std::move(scales));
+
   HloInstruction::InstructionVector summands(2);
-  summands[scaled_index] = clone(scaled, std::move(factors));
+  summands[scaled_index] = cloned_scaled;
   summands[1 - scaled_index] = bind(carry);
   return HlosAndRequirements{
       add, clone(add, std::move(summands)), std::move(requirements),

@@ -96,6 +96,74 @@ ENTRY main {
   check("gfx938", false);
 }
 
+TEST_F(GemmFusionScaledInt8Test, MatchesLeftAssociativeWhileCarryOnGfx936) {
+  constexpr absl::string_view hlo = R"(
+HloModule scaled_int8_left_assoc
+cond {
+  p = (f32[16,24]{1,0}, s8[16,32]{1,0}, s8[24,32]{1,0}, f32[16]{0}, f32[24]{0}) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+body {
+  p = (f32[16,24]{1,0}, s8[16,32]{1,0}, s8[24,32]{1,0}, f32[16]{0}, f32[24]{0}) parameter(0)
+  acc = f32[16,24]{1,0} get-tuple-element(p), index=0
+  a = s8[16,32]{1,0} get-tuple-element(p), index=1
+  b = s8[24,32]{1,0} get-tuple-element(p), index=2
+  sx = f32[16]{0} get-tuple-element(p), index=3
+  sw = f32[24]{0} get-tuple-element(p), index=4
+  dot = s32[16,24]{1,0} dot(a,b), lhs_contracting_dims={1}, rhs_contracting_dims={1}
+  values = f32[16,24]{1,0} convert(dot)
+  row = f32[16,24]{1,0} broadcast(sx), dimensions={0}
+  col = f32[16,24]{1,0} broadcast(sw), dimensions={1}
+  row_scaled = f32[16,24]{1,0} multiply(values, row)
+  scaled = f32[16,24]{1,0} multiply(row_scaled, col)
+  next = f32[16,24]{1,0} add(acc, scaled)
+  ROOT out = (f32[16,24]{1,0}, s8[16,32]{1,0}, s8[24,32]{1,0}, f32[16]{0}, f32[24]{0}) tuple(next,a,b,sx,sw)
+}
+ENTRY main {
+  param = (f32[16,24]{1,0}, s8[16,32]{1,0}, s8[24,32]{1,0}, f32[16]{0}, f32[24]{0}) parameter(0)
+  ROOT w = (f32[16,24]{1,0}, s8[16,32]{1,0}, s8[24,32]{1,0}, f32[16]{0}, f32[24]{0}) while(param), condition=cond, body=body
+}
+)";
+  auto check = [&](const char* architecture, bool expected) {
+    TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+    GemmFusion pass(
+        se::GpuComputeCapability{se::RocmComputeCapability{architecture}});
+    ASSERT_THAT(pass.Run(module.get()), absl_testing::IsOk());
+    const auto* body =
+        module->entry_computation()->root_instruction()->while_body();
+    const auto* accumulator = body->root_instruction()->operand(0);
+    if (!expected) {
+      if (accumulator->IsCustomFusion()) {
+        TF_ASSERT_OK_AND_ASSIGN(
+            auto backend, accumulator->backend_config<GpuBackendConfig>());
+        EXPECT_FALSE(backend.fusion_backend_config()
+                         .preserve_int8_gemm_accumulate_rounding());
+      } else {
+        EXPECT_EQ(accumulator->opcode(), HloOpcode::kAdd);
+      }
+      return;
+    }
+    ASSERT_TRUE(accumulator->IsCustomFusion());
+    TF_ASSERT_OK_AND_ASSIGN(auto backend,
+                            accumulator->backend_config<GpuBackendConfig>());
+    EXPECT_TRUE(backend.fusion_backend_config()
+                    .preserve_int8_gemm_accumulate_rounding());
+    ASSERT_EQ(accumulator->operand_count(), 5);
+    const auto* add = accumulator->fused_expression_root();
+    ASSERT_EQ(add->opcode(), HloOpcode::kAdd);
+    const auto* scaled = add->operand(1);
+    ASSERT_EQ(scaled->opcode(), HloOpcode::kMultiply);
+    const auto* inner = scaled->operand(0);
+    ASSERT_EQ(inner->opcode(), HloOpcode::kMultiply);
+    ASSERT_EQ(inner->operand(0)->opcode(), HloOpcode::kConvert);
+    EXPECT_EQ(inner->operand(0)->operand(0)->opcode(), HloOpcode::kDot);
+    EXPECT_EQ(inner->operand(1)->opcode(), HloOpcode::kBroadcast);
+    EXPECT_EQ(scaled->operand(1)->opcode(), HloOpcode::kBroadcast);
+  };
+  check("gfx936", true);
+  check("gfx938", false);
+}
+
 TEST_F(GemmFusionScaledInt8Test, NoWhileCallerAndNoParameter) {
   TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
     ENTRY main {

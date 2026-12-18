@@ -63,6 +63,7 @@ limitations under the License.
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/cublas_cudnn.h"
 #include "xla/service/gpu/ir_emission_utils.h"
+#include "xla/service/gpu/rocm_optimization_profile.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/device_description.h"
@@ -443,11 +444,9 @@ ConfigAssignerPass::GetEnabledBackends(
     // NOTE(ROCm): Do not disable hipblaslt backends even with
     // xla_gpu_enable_cublaslt=false since we need them for fp8
   } else {
-    const auto* rocm = target_config->device_description
-                           .gpu_compute_capability()
-                           .rocm_compute_capability();
-    // Keep rocBLAS fission candidates on gfx936 subject to INT8 GEMM admission.
-    if (rocm == nullptr || rocm->gfx_version() != "gfx936") {
+    if (!GetRocmOptimizationProfile(
+             target_config->device_description.gpu_compute_capability())
+             .codegen.rocblas_int8_gemm_fission) {
       disabled_autotune_backends.push_back(autotuner::Backend::ROCBLAS_FISSION);
     }
   }

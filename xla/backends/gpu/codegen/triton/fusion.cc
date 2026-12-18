@@ -66,6 +66,7 @@ limitations under the License.
 #include "xla/service/gpu/gpu_constants.h"
 #include "xla/service/gpu/hlo_fusion_analysis.h"
 #include "xla/service/gpu/ir_emission_utils.h"
+#include "xla/service/gpu/rocm_optimization_profile.h"
 #include "xla/service/gpu/ir_emitter_context.h"
 #include "xla/service/gpu/kernel_reuse_cache.h"
 #include "xla/service/gpu/launch_dimensions.h"
@@ -249,6 +250,42 @@ std::string TritonFusion::KernelCacheDiscriminator(
           : "");
 }
 
+std::string TritonFusion::KernelCacheDiscriminator(
+    const FusionBackendConfig& config,
+    absl::Span<const emitters::KernelArgument> kernel_arguments,
+    const se::GpuComputeCapability& gpu_cc,
+    const DebugOptions& debug_options) {
+  std::string base = KernelCacheDiscriminator(config);
+  const auto& codegen = GetRocmOptimizationProfile(gpu_cc).codegen;
+  const bool allow_bounded = !debug_options.xla_gpu_enable_fast_min_max();
+  const bool bounded_f32 = allow_bounded && codegen.bounded_f32_to_s8_arith;
+  const bool global_mof_bounded_f16 =
+      allow_bounded && codegen.bounded_f16_bf16_to_s8_arith &&
+      debug_options.xla_gpu_unsupported_enable_triton_multi_output_fusion();
+  const bool raw_buffer_hints =
+      codegen.raw_buffer_flavor == AmdgpuRawBufferFlavor::kGfx9LegacyGlcSlc;
+  bool rms_scale_invariant = false;
+  if (raw_buffer_hints && config.has_fp32_rms_quantization_scale_operand()) {
+    const unsigned scale = config.fp32_rms_quantization_scale_operand();
+    rms_scale_invariant = scale + 1 < kernel_arguments.size() &&
+                          kernel_arguments[scale].invariant();
+  }
+  const int policy_bits =
+      static_cast<int>(bounded_f32) |
+      (static_cast<int>(global_mof_bounded_f16) << 1) |
+      (static_cast<int>(raw_buffer_hints &&
+                        config.is_wide_bf16_packed_dequantization())
+       << 2) |
+      (static_cast<int>(rms_scale_invariant) << 3);
+  if (policy_bits == 0) {
+    return base;
+  }
+  if (base == "TritonFusion") {
+    return absl::StrCat("TritonFusion:v3:p", policy_bits);
+  }
+  return absl::StrCat(base, ":p", policy_bits);
+}
+
 xla::Future<TritonFusion::EmitResult> TritonFusion::Emit(
     IrEmitterContext& ir_emitter_context, const HloFusionInstruction& fusion,
     const HloInstruction* instr_override,
@@ -376,8 +413,10 @@ xla::Future<TritonFusion::EmitResult> TritonFusion::Emit(
         });
   };
 
-  std::string discriminator =
-      KernelCacheDiscriminator(analysis_.fusion_backend_config());
+  std::string discriminator = KernelCacheDiscriminator(
+      analysis_.fusion_backend_config(), kernel_arguments.args(),
+      ir_emitter_context.gpu_device_info().gpu_compute_capability(),
+      fusion.GetModule()->config().debug_options());
   auto [status_or_entry, was_cached] =
       ir_emitter_context.kernel_cache().GetWithStatus(
           hlo_computation, kernel_arguments.args(), discriminator, generate);

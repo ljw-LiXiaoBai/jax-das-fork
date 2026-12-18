@@ -74,6 +74,15 @@ HloInstruction* MatchFp32QuantizationDivide(HloInstruction& quantization,
   return divide;
 }
 
+bool IsFinitePositiveScalar(const HloInstruction& hlo) {
+  if (hlo.opcode() != HloOpcode::kConstant ||
+      !ShapeUtil::IsScalar(hlo.shape())) {
+    return false;
+  }
+  const std::optional<double> value = hlo.literal().GetAsDouble({});
+  return value.has_value() && std::isfinite(*value) && *value > 0.0;
+}
+
 struct RmsParameters {
   int64_t input;
   int64_t weight;
@@ -87,9 +96,10 @@ std::optional<RmsParameters> MatchFp32RmsNormalization(
   HloInstruction* norms = nullptr;
   if (!Match(
           normalized,
-          m::Multiply(
-              m::Multiply(m::Op(&input).WithOpcode(HloOpcode::kParameter),
-                          m::Broadcast(&norms)),
+          m::MultiplyAnyOrder(
+              m::MultiplyAnyOrder(
+                  m::Op(&input).WithOpcode(HloOpcode::kParameter),
+                  m::Broadcast(&norms)),
               m::Broadcast(&weight_broadcast, m::Op(&weight).WithOpcode(
                                                   HloOpcode::kParameter)))) ||
       !HasShape(*normalized, F32, {kRmsScaleRows, kRmsScaleWidth}) ||
@@ -101,14 +111,21 @@ std::optional<RmsParameters> MatchFp32RmsNormalization(
     return std::nullopt;
   }
   HloInstruction* sum = nullptr;
+  HloInstruction* eps = nullptr;
+  auto eps_pattern = m::AnyOf<HloInstruction>(
+      m::Broadcast(m::ConstantScalar(&eps)),
+      m::Broadcast(m::Convert(m::ConstantScalar(&eps))),
+      m::Convert(m::Broadcast(m::ConstantScalar(&eps))));
   if (!Match(
           norms->mutable_operand(0),
-          m::Rsqrt(m::Add(m::Multiply(m::Reduce(&sum,
-                                                m::Multiply(m::Op().Is(input),
-                                                            m::Op().Is(input)),
-                                                m::ConstantScalar(0)),
-                                      BroadcastedScalar(1.0f / kRmsScaleWidth)),
-                          BroadcastedScalar(1.0e-6f)))) ||
+          m::Rsqrt(m::AddAnyOrder(
+              m::MultiplyAnyOrder(
+                  m::Reduce(&sum,
+                            m::Multiply(m::Op().Is(input), m::Op().Is(input)),
+                            m::ConstantScalar(0)),
+                  BroadcastedScalar(1.0f / kRmsScaleWidth)),
+              eps_pattern))) ||
+      eps == nullptr || !IsFinitePositiveScalar(*eps) ||
       !absl::c_equal(sum->dimensions(), std::array<int64_t, 1>{1}) ||
       !IsScalarReducer(*sum->to_apply(), HloOpcode::kAdd, F32)) {
     return std::nullopt;
@@ -227,10 +244,11 @@ absl::StatusOr<bool> TryTuneRmsScale(HloInstruction* fusion,
   HloInstruction* normalized = nullptr;
   if (!Match(
           body->root_instruction(),
-          m::Multiply(m::Reduce(&max_abs, m::Abs(m::Op(&normalized)),
-                                m::ConstantScalar(
-                                    -std::numeric_limits<float>::infinity())),
-                      BroadcastedScalar(1.0f / 127.0f))) ||
+          m::MultiplyAnyOrder(
+              m::Reduce(&max_abs, m::Abs(m::Op(&normalized)),
+                        m::ConstantScalar(
+                            -std::numeric_limits<float>::infinity())),
+              BroadcastedScalar(1.0f / 127.0f))) ||
       !absl::c_equal(max_abs->dimensions(), std::array<int64_t, 1>{1}) ||
       !IsScalarReducer(*max_abs->to_apply(), HloOpcode::kMaximum, F32)) {
     return false;
@@ -296,42 +314,46 @@ bool MatchLowPrecisionRmsNormalization(I* normalized, PrimitiveType type) {
                .WithOpcode(HloOpcode::kParameter)
                .WithShape(type, {kRmsScaleWidth});
   auto mean = [&](auto squares) {
-    return m::Multiply(
+    return m::MultiplyAnyOrder(
         m::Reduce(&sum, squares, m::ConstantScalar(0.0f).WithShape(F32, {})),
         m::Broadcast(m::ConstantScalar(1.0f / kRmsScaleWidth)));
   };
   I* factor = nullptr;
-  const auto bf16_product =
-      m::Multiply(m::Convert(x).WithShape(F32, {kRmsScaleRows, kRmsScaleWidth}),
-                  m::Convert(m::Broadcast(&norms, m::Op(&factor))));
+  const auto bf16_product = m::MultiplyAnyOrder(
+      m::Convert(x).WithShape(F32, {kRmsScaleRows, kRmsScaleWidth}),
+      m::Convert(m::Broadcast(&norms, m::Op(&factor))));
   const auto bf16_narrow =
       m::Convert(bf16_product).WithShape(BF16, {kRmsScaleRows, kRmsScaleWidth});
   if (!(type == BF16
             ? Match(normalized,
-                    m::Multiply(m::Convert(bf16_narrow),
-                                m::Broadcast(&weights, m::Convert(w))))
+                    m::MultiplyAnyOrder(
+                        m::Convert(bf16_narrow),
+                        m::Broadcast(&weights, m::Convert(w))))
             : Match(normalized,
-                    m::Multiply(
-                        m::Multiply(x, m::Broadcast(&norms, m::Op(&factor))),
+                    m::MultiplyAnyOrder(
+                        m::MultiplyAnyOrder(
+                            x, m::Broadcast(&norms, m::Op(&factor))),
                         m::Broadcast(&weights, w))))) {
     return false;
   }
   const auto promoted = m::Convert(m::Op().Is(input))
                             .WithShape(F32, {kRmsScaleRows, kRmsScaleWidth});
   const auto bf16_mean = mean(m::Multiply(promoted, promoted));
-  const auto bf16_eps = m::Convert(
-      m::Broadcast(m::ConstantScalar(static_cast<float>(bfloat16(1.0e-6f)))
-                       .WithShape(BF16, {})));
+  I* eps = nullptr;
+  const auto bf16_eps =
+      m::Convert(m::Broadcast(m::ConstantScalar(&eps).WithShape(BF16, {})));
   const auto fp16_mean = m::Convert(
       mean(m::Convert(m::Multiply(m::Op().Is(input), m::Op().Is(input)))));
-  const auto fp16_eps = m::Broadcast(
-      m::ConstantScalar(static_cast<float>(half(1.0e-6f))).WithShape(F16, {}));
+  const auto fp16_eps =
+      m::Broadcast(m::ConstantScalar(&eps).WithShape(F16, {}));
   const bool matched =
       type == BF16
-          ? Match(factor, m::Convert(m::Rsqrt(m::Add(bf16_mean, bf16_eps)))
-                              .WithShape(BF16, {kRmsScaleRows}))
-          : Match(factor, m::Rsqrt(m::Add(fp16_mean, fp16_eps)));
-  return matched && IsRowBroadcast(*norms) &&
+          ? Match(factor,
+                  m::Convert(m::Rsqrt(m::AddAnyOrder(bf16_mean, bf16_eps)))
+                      .WithShape(BF16, {kRmsScaleRows}))
+          : Match(factor, m::Rsqrt(m::AddAnyOrder(fp16_mean, fp16_eps)));
+  return matched && eps != nullptr && IsFinitePositiveScalar(*eps) &&
+         IsRowBroadcast(*norms) &&
          absl::c_equal(weights->dimensions(), std::array<int64_t, 1>{1}) &&
          absl::c_equal(sum->dimensions(), std::array<int64_t, 1>{1}) &&
          IsScalarReducer(*sum->to_apply(), HloOpcode::kAdd, F32) &&
@@ -409,8 +431,9 @@ absl::StatusOr<bool> TryFuseLowPrecisionRmsQuantization(
   if (scale_2d->opcode() != HloOpcode::kBitcast ||
       !HasShape(*scale_2d, type, {kRmsScaleRows, 1}) ||
       !HasPlainSemantics(*scale_2d) || scale_2d->user_count() != 1 ||
-      root->opcode() != HloOpcode::kTuple || root->operand_count() != 2 ||
-      root->operand(0) != quantization || root->operand(1) != scale_2d ||
+      root->opcode() != HloOpcode::kTuple || root->operand_count() < 2 ||
+      absl::c_count(root->operands(), quantization) != 1 ||
+      absl::c_count(root->operands(), scale_2d) != 1 ||
       root->HasControlDependencies()) {
     return false;
   }
@@ -419,8 +442,9 @@ absl::StatusOr<bool> TryFuseLowPrecisionRmsQuantization(
   I* scale_values = nullptr;
   const float negative_infinity = -std::numeric_limits<float>::infinity();
   auto scale_pattern = [&](auto init, auto multiplier) {
-    return m::Multiply(m::Reduce(&max_abs, m::Abs(m::Op(&scale_values)), init),
-                       m::Broadcast(multiplier));
+    return m::MultiplyAnyOrder(
+        m::Reduce(&max_abs, m::Abs(m::Op(&scale_values)), init),
+        m::Broadcast(multiplier));
   };
   I* scale_root = scale->fused_expression_root();
   if (!(type == BF16

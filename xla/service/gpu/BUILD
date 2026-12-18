@@ -1056,12 +1056,34 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "rocm_optimization_profile",
+    srcs = ["rocm_optimization_profile.cc"],
+    hdrs = ["rocm_optimization_profile.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [
+        "//xla/stream_executor:device_description",
+        "@com_google_absl//absl/log:check",
+    ],
+)
+
+xla_cc_test(
+    name = "rocm_optimization_profile_test",
+    srcs = ["rocm_optimization_profile_test.cc"],
+    deps = [
+        ":rocm_optimization_profile",
+        "//xla/stream_executor:device_description",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "ir_emission_utils",
     srcs = ["ir_emission_utils.cc"],
     hdrs = ["ir_emission_utils.h"],
     compatible_with = get_compatible_with_portable(),
     deps = [
         ":backend_configs_cc",
+        ":rocm_optimization_profile",
         ":target_util",
         "//xla:permutation_util",
         "//xla:shape_util",
@@ -3145,6 +3167,7 @@ cc_library(
         ":backend_configs_cc",
         ":ir_emission_utils",
         ":reduction_utils",
+        ":rocm_optimization_profile",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/codegen:hlo_fusion_spec",

@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/transforms/triton_row_quantization_common.h"
+#include "xla/service/gpu/rocm_optimization_profile.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -39,10 +40,9 @@ using namespace row_quantization;
 absl::StatusOr<bool> TritonRowQuantizationRewriter::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  const se::RocmComputeCapability* rocm =
-      device_info_.gpu_compute_capability().rocm_compute_capability();
   const DebugOptions& options = module->config().debug_options();
-  if (rocm == nullptr || rocm->gfx_version() != "gfx936" ||
+  if (!GetRocmOptimizationProfile(device_info_.gpu_compute_capability())
+           .policy.enable_triton_row_quant_rewriter ||
       device_info_.threads_per_warp() != 64 ||
       device_info_.threads_per_block_limit() < 128 || module->has_schedule() ||
       options.xla_gpu_ftz() || options.xla_gpu_enable_fast_min_max() ||

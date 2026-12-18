@@ -49,3 +49,55 @@ func.func @without_rne(%x: tensor<8xf32>) -> tensor<8xi8> {
   %q = stablehlo.convert %min : (tensor<8xf32>) -> tensor<8xi8>
   return %q : tensor<8xi8>
 }
+
+// DIRECT-LABEL: func.func @asymmetric_bounds
+// DIRECT: %[[ROUNDED:.*]] = math.roundeven
+// DIRECT: arith.maxnumf %[[ROUNDED]], %{{.*}}
+// DIRECT: arith.minnumf
+// DIRECT: arith.cmpf uno, %[[ROUNDED]], %[[ROUNDED]]
+// DIRECT-NOT: arith.cmpf
+// DIRECT: arith.fptosi
+// DIRECT: return
+// GENERIC-LABEL: func.func @asymmetric_bounds
+// GENERIC: arith.cmpf ole
+func.func @asymmetric_bounds(%x: tensor<8xf32>) -> tensor<8xi8> {
+  %rounded = math.roundeven %x : tensor<8xf32>
+  %lo = arith.constant dense<-128.0> : tensor<8xf32>
+  %hi = arith.constant dense<127.0> : tensor<8xf32>
+  %max = stablehlo.maximum %lo, %rounded : tensor<8xf32>
+  %min = stablehlo.minimum %max, %hi : tensor<8xf32>
+  %q = stablehlo.convert %min : (tensor<8xf32>) -> tensor<8xi8>
+  return %q : tensor<8xi8>
+}
+
+// DIRECT-LABEL: func.func @reversed_clamp_order
+// DIRECT: %[[ROUNDED:.*]] = math.roundeven
+// DIRECT: arith.maxnumf %[[ROUNDED]], %{{.*}}
+// DIRECT: arith.minnumf
+// DIRECT: arith.cmpf uno, %[[ROUNDED]], %[[ROUNDED]]
+// DIRECT-NOT: arith.cmpf
+// DIRECT: arith.fptosi
+// DIRECT: return
+// GENERIC-LABEL: func.func @reversed_clamp_order
+// GENERIC: arith.cmpf ole
+func.func @reversed_clamp_order(%x: tensor<8xf32>) -> tensor<8xi8> {
+  %rounded = math.roundeven %x : tensor<8xf32>
+  %lo = arith.constant dense<-128.0> : tensor<8xf32>
+  %hi = arith.constant dense<127.0> : tensor<8xf32>
+  %min = stablehlo.minimum %rounded, %hi : tensor<8xf32>
+  %max = stablehlo.maximum %lo, %min : tensor<8xf32>
+  %q = stablehlo.convert %max : (tensor<8xf32>) -> tensor<8xi8>
+  return %q : tensor<8xi8>
+}
+
+// FALLBACK-LABEL: func.func @out_of_range_bound
+// FALLBACK: arith.cmpf ole
+func.func @out_of_range_bound(%x: tensor<8xf32>) -> tensor<8xi8> {
+  %rounded = math.roundeven %x : tensor<8xf32>
+  %lo = arith.constant dense<-129.0> : tensor<8xf32>
+  %hi = arith.constant dense<127.0> : tensor<8xf32>
+  %max = stablehlo.maximum %lo, %rounded : tensor<8xf32>
+  %min = stablehlo.minimum %max, %hi : tensor<8xf32>
+  %q = stablehlo.convert %min : (tensor<8xf32>) -> tensor<8xi8>
+  return %q : tensor<8xi8>
+}

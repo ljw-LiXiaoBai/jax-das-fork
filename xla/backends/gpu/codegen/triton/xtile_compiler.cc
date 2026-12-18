@@ -120,6 +120,7 @@ limitations under the License.
 #include "xla/service/dump.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/ir_emission_utils.h"
+#include "xla/service/gpu/rocm_optimization_profile.h"
 #include "xla/service/gpu/llvm_gpu_backend/nvptx_libdevice_path.h"
 #include "xla/service/gpu/model/triton_emitter_constraints.h"
 #include "xla/service/hlo_module_config.h"
@@ -728,20 +729,20 @@ absl::Status LowerXTileToTriton(
     // unsupported types.
     pm.enableVerifier(/*enabled=*/false);
     pm.addPass(mlir::triton::xla::createTensorLowerToTritonPass());
-    const auto* rocm =
-        device_info.gpu_compute_capability().rocm_compute_capability();
+    const auto& codegen =
+        GetRocmOptimizationProfile(device_info.gpu_compute_capability())
+            .codegen;
     const DebugOptions& debug_options = hlo_module.config().debug_options();
     xtile::StablehloLowerToArithPassOptions arith_options;
-    const bool lower_bounded_to_s8 =
-        rocm != nullptr && rocm->gfx_version() == "gfx936" &&
+    const bool allow_bounded_to_s8 =
         !debug_options.xla_gpu_enable_fast_min_max();
-    arith_options.lower_bounded_f32_to_s8 = lower_bounded_to_s8;
+    arith_options.lower_bounded_f32_to_s8 =
+        allow_bounded_to_s8 && codegen.bounded_f32_to_s8_arith;
     arith_options.lower_bounded_f16_to_s8 =
-        lower_bounded_to_s8 &&
+        allow_bounded_to_s8 && codegen.bounded_f16_bf16_to_s8_arith &&
         (debug_options
              .xla_gpu_unsupported_enable_triton_multi_output_fusion() ||
-         LowersGfx936BoundedF16ToS8(
-             fusion, device_info.gpu_compute_capability()));
+         LowersBoundedF16ToS8(fusion, device_info.gpu_compute_capability()));
     pm.addPass(xtile::createStablehloLowerToArithPass(arith_options));
     pm.addPass(mlir::triton::xla::createArithFP8ConversionToTritonPass());
     pm.addPass(xtile::createLegalizeUnsignedIntegersAsSignlessPass());

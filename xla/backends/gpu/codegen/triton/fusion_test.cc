@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
 #include "xla/backends/gpu/codegen/fusions.h"
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
+#include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -46,6 +47,7 @@ limitations under the License.
 #include "xla/service/gpu/target_constants.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/launch_dim.h"
+#include "xla/xla.pb.h"
 #include "xla/tsl/platform/statusor.h"
 
 namespace xla {
@@ -266,6 +268,124 @@ TEST_F(TritonFusionTest, KernelReuseCacheDistinguishesBlockConfigAndMarkers) {
   equivalent.mutable_block_level_fusion_config()->set_num_tiles_per_pid(1);
   EXPECT_EQ(TritonFusion::KernelCacheDiscriminator(baseline),
             TritonFusion::KernelCacheDiscriminator(equivalent));
+}
+
+TEST_F(TritonFusionTest,
+       KernelReuseCacheDistinguishesInvariantScaleAndBoundedPolicy) {
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+ENTRY main {
+  p = f32[16,16] parameter(0)
+  ROOT r = f32[16,16] negate(p)
+})"));
+
+  const se::GpuComputeCapability gfx936{se::RocmComputeCapability{"gfx936"}};
+  const se::GpuComputeCapability gfx938{se::RocmComputeCapability{"gfx938"}};
+  const se::GpuComputeCapability ampere{se::CudaComputeCapability::Ampere()};
+
+  FusionBackendConfig empty_config;
+  DebugOptions default_opts;
+  EXPECT_EQ(TritonFusion::KernelCacheDiscriminator(empty_config, {}, gfx938,
+                                                   default_opts),
+            "TritonFusion");
+  EXPECT_EQ(TritonFusion::KernelCacheDiscriminator(empty_config, {}, ampere,
+                                                   default_opts),
+            "TritonFusion");
+
+  FusionBackendConfig rms_config;
+  rms_config.set_kind("__triton");
+  rms_config.set_fp32_rms_quantization_scale_operand(1);
+  auto* block = rms_config.mutable_block_level_fusion_config();
+  block->set_num_warps(4);
+  block->set_num_ctas(1);
+  block->set_num_stages(1);
+  auto* tile = block->add_output_tiles();
+  tile->add_sizes(2);
+  tile->add_sizes(4096);
+
+  auto make_args = [](bool scale_invariant) {
+    std::vector<emitters::KernelArgument> args;
+    for (int i = 0; i < 4; ++i) {
+      emitters::KernelArgument arg(Shape{});
+      arg.set_slice_index(i);
+      arg.set_alignment(16);
+      arg.set_aliased(false);
+      arg.set_written(i == 3);
+      arg.set_invariant(i == 1 ? scale_invariant : (i < 3));
+      args.push_back(std::move(arg));
+    }
+    return args;
+  };
+  const auto invariant_args = make_args(/*scale_invariant=*/true);
+  const auto mutable_args = make_args(/*scale_invariant=*/false);
+
+  DebugOptions fast_minmax_opts = default_opts;
+  fast_minmax_opts.set_xla_gpu_enable_fast_min_max(true);
+  DebugOptions global_mof_opts = default_opts;
+  global_mof_opts.set_xla_gpu_unsupported_enable_triton_multi_output_fusion(
+      true);
+
+  const std::string disc_inv = TritonFusion::KernelCacheDiscriminator(
+      rms_config, invariant_args, gfx936, default_opts);
+  const std::string disc_mut = TritonFusion::KernelCacheDiscriminator(
+      rms_config, mutable_args, gfx936, default_opts);
+  const std::string disc_fast = TritonFusion::KernelCacheDiscriminator(
+      rms_config, invariant_args, gfx936, fast_minmax_opts);
+  const std::string disc_mof = TritonFusion::KernelCacheDiscriminator(
+      rms_config, invariant_args, gfx936, global_mof_opts);
+  EXPECT_NE(disc_inv, disc_mut);
+  EXPECT_NE(disc_inv, disc_fast);
+  EXPECT_NE(disc_inv, disc_mof);
+
+  EXPECT_EQ(TritonFusion::KernelCacheDiscriminator(rms_config, invariant_args,
+                                                   gfx938, default_opts),
+            TritonFusion::KernelCacheDiscriminator(rms_config, mutable_args,
+                                                   gfx938, default_opts));
+
+  struct CacheCase {
+    std::string discriminator;
+    const std::vector<emitters::KernelArgument>* args;
+    std::string name;
+  };
+  std::vector<CacheCase> cases = {
+      {disc_inv, &invariant_args, "invariant_scale"},
+      {disc_mut, &mutable_args, "mutable_scale"},
+      {disc_fast, &invariant_args, "fast_minmax"},
+      {disc_mof, &invariant_args, "global_mof"},
+  };
+  for (bool reversed : {false, true}) {
+    if (reversed) {
+      std::reverse(cases.begin(), cases.end());
+    }
+    KernelReuseCache cache;
+    for (const auto& c : cases) {
+      for (bool expected_hit : {false, true}) {
+        auto [future, hit] = cache.GetWithStatus(
+            module->entry_computation(), *c.args, c.discriminator,
+            [&]() -> xla::Future<KernelReuseCache::Entry> {
+              return KernelReuseCache::Entry{c.name};
+            });
+        EXPECT_EQ(hit, expected_hit);
+        TF_ASSERT_OK_AND_ASSIGN(const KernelReuseCache::Entry* entry,
+                                future.Await());
+        EXPECT_EQ(entry->kernel_name, c.name);
+      }
+    }
+    CompilationCacheProto persisted;
+    ASSERT_TRUE(persisted.ParseFromString(cache.Export().SerializeAsString()));
+    KernelReuseCache restored;
+    ASSERT_TRUE(restored.Load(persisted).ok());
+    for (const auto& c : cases) {
+      auto [future, hit] = restored.GetWithStatus(
+          module->entry_computation(), *c.args, c.discriminator,
+          []() -> xla::Future<KernelReuseCache::Entry> {
+            return absl::InternalError("Expected persisted cache hit");
+          });
+      ASSERT_TRUE(hit);
+      TF_ASSERT_OK_AND_ASSIGN(const KernelReuseCache::Entry* entry,
+                              future.Await());
+      EXPECT_EQ(entry->kernel_name, c.name);
+    }
+  }
 }
 
 }  // namespace
