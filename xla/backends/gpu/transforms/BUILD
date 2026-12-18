@@ -3802,6 +3802,21 @@ cc_library(
     ],
 )
 
+xla_cc_test(
+    name = "topk_convert_specialization_test",
+    srcs = ["topk_convert_specialization_test.cc"],
+    deps = [
+        ":topk_specializer",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/parser:hlo_parser",
+        "//xla/service:hlo_verifier",
+        "//xla/stream_executor:device_description",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 xla_test(
     name = "topk_specializer_test",
     srcs = ["topk_specializer_test.cc"],
@@ -4520,6 +4535,38 @@ xla_cc_test(
         "//xla/stream_executor:device_description",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+xla_cc_test(
+    name = "sort_rewriter_short_integer_test",
+    srcs = ["sort_rewriter_short_integer_test.cc"],
+    deps = [
+        ":sort_rewriter",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/parser:hlo_parser",
+        "//xla/stream_executor:device_description",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+xla_cc_test(
+    name = "sort_rewriter_prefix_test",
+    srcs = ["sort_rewriter_prefix_test.cc"],
+    deps = [
+        ":sort_rewriter",
+        "//xla:literal_util",
+        "//xla:types",
+        "//xla/hlo/evaluator:hlo_evaluator",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/parser:hlo_parser",
+        "//xla/service:hlo_verifier",
+        "//xla/stream_executor:device_description",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_googletest//:gtest_main",
     ],
 )

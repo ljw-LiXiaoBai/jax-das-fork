@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -164,6 +168,9 @@ absl::StatusOr<CustomKernel> GetTopKKernel(
     case PrimitiveType::F32:
       return GetTypedTopK<float>(std::move(name), num_elements, k, batch_size,
                                  platform_name, wavefront_size);
+    case PrimitiveType::F16:
+      return GetTypedTopK<half>(std::move(name), num_elements, k, batch_size,
+                               platform_name, wavefront_size);
     case PrimitiveType::BF16:
       return GetTypedTopK<bfloat16>(std::move(name), num_elements, k,
                                     batch_size, platform_name, wavefront_size);

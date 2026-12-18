@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,7 +26,9 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
+#include "xla/types.h"
 #include "xla/stream_executor/gpu/gpu_kernel_registry.h"
 #include "xla/stream_executor/gpu/topk_kernel.h"
 #include "xla/stream_executor/kernel_symbol_registry.h"
@@ -267,6 +273,75 @@ struct TopK {
 // instantiations of Run() from the multiple monomorphizations of Run().
 extern __device__ __shared__ int shmem[];
 
+#if defined(__gfx936__)
+enum class SmallTopKResult { kComputed, kNonFinite };
+
+// Retain each thread's K candidates, then select one block winner at a time.
+template <size_t K, typename T>
+__device__ SmallTopKResult SelectFiniteTopK(T* data, int n, T* values,
+                                            uint32_t* indices, int k,
+                                            uint64_t* scratch) {
+  constexpr int kWaveSize = 64;
+  uint64_t best[K] = {};
+  int non_finite = 0;
+  for (uint32_t i = threadIdx.x; i < static_cast<uint32_t>(n);
+       i += blockDim.x) {
+    float value = static_cast<float>(data[i]);
+    // Match the configured floating-point treatment of zero and denormals.
+    uint32_t bits = __float_as_uint(value == 0.0f ? 0.0f : value);
+    non_finite |= (bits & 0x7f800000u) == 0x7f800000u;
+    uint32_t ordered = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    uint64_t item = (static_cast<uint64_t>(ordered) << 32) |
+                    (0xffffffffu - static_cast<uint32_t>(i));
+#pragma unroll
+    for (int j = 0; j < K; ++j) {
+      uint64_t previous = best[j];
+      best[j] = previous > item ? previous : item;
+      item = previous < item ? previous : item;
+    }
+  }
+  if (__syncthreads_or(non_finite)) return SmallTopKResult::kNonFinite;
+
+  int waves = blockDim.x / kWaveSize;
+  uint64_t* winner = scratch + waves;
+  for (int output = 0; output < k; ++output) {
+    uint64_t value = best[0];
+#pragma unroll
+    for (int offset = kWaveSize / 2; offset > 0; offset /= 2) {
+      uint64_t other = GpuShuffle<ShflType::kDown>(value, offset);
+      value = value > other ? value : other;
+    }
+    if (threadIdx.x % kWaveSize == 0) {
+      scratch[threadIdx.x / kWaveSize] = value;
+    }
+    __syncthreads();
+    if (threadIdx.x < kWaveSize) {
+      value = threadIdx.x < waves ? scratch[threadIdx.x] : 0;
+#pragma unroll
+      for (int offset = kWaveSize / 2; offset > 0; offset /= 2) {
+        uint64_t other = GpuShuffle<ShflType::kDown>(value, offset);
+        value = value > other ? value : other;
+      }
+      if (threadIdx.x == 0) {
+        *winner = value;
+        uint32_t index = 0xffffffffu - static_cast<uint32_t>(value);
+        indices[output] = index;
+        values[output] = data[index];
+      }
+    }
+    __syncthreads();
+    bool selected = best[0] == *winner;
+#pragma unroll
+    for (int j = 0; j < K - 1; ++j) {
+      best[j] = selected ? best[j + 1] : best[j];
+    }
+    best[K - 1] = selected ? 0 : best[K - 1];
+    __syncthreads();
+  }
+  return SmallTopKResult::kComputed;
+}
+#endif
+
 template <size_t K, typename KT, typename VT>
 __launch_bounds__(stream_executor::gpu::kTopKMaxThreadsPerBlock, 1) __global__
     void Run(KT* data, int n, KT* result, uint32_t* result_idxs, int k) {
@@ -281,6 +356,17 @@ __launch_bounds__(stream_executor::gpu::kTopKMaxThreadsPerBlock, 1) __global__
     slice_size++;
   }
 
+#if defined(__gfx936__)
+  if constexpr (std::is_same_v<KT, float> || std::is_same_v<KT, xla::half> ||
+                std::is_same_v<KT, xla::bfloat16>) {
+    if (blockDim.x >= 64 && blockDim.x % 64 == 0 &&
+        SelectFiniteTopK<K>(in, n, vals_out, idxs_out, k,
+                            reinterpret_cast<uint64_t*>(shmem)) ==
+            SmallTopKResult::kComputed) {
+      return;
+    }
+  }
+#endif
   obj.PerWarpTopK(in, slice_size);
   obj.MergeTopKs(vals_out, idxs_out);
 }

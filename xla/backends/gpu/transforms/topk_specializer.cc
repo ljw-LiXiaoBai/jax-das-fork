@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,6 +23,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -386,6 +391,48 @@ class SpecializeTopkVisitor : public DfsHloRewriteVisitor {
       ABSL_ASSIGN_OR_RETURN(HloInstruction * new_topk,
                        RewriteStableTopKToUint64(topk));
       return ReplaceInstruction(topk, new_topk);
+    }
+
+    // F16 and BF16 embed exactly in F32.
+    const se::RocmComputeCapability* rocm_cc =
+        compute_capability_.rocm_compute_capability();
+    HloInstruction* converted = topk->mutable_operand(0);
+    if (rocm_cc != nullptr && rocm_cc->gfx_version() == "gfx936" &&
+        converted->opcode() == HloOpcode::kConvert &&
+        converted->shape().element_type() == F32 &&
+        converted->shape().dimensions().size() >= 1 &&
+        converted->shape().dimensions().size() <= 2 &&
+        !converted->shape().is_dynamic()) {
+      HloInstruction* source = converted->mutable_operand(0);
+      PrimitiveType source_type = source->shape().element_type();
+      int64_t axis = converted->shape().dimensions().size() - 1;
+      int64_t n = converted->shape().dimensions(axis);
+      int64_t k = topk->shape().tuple_shapes(0).dimensions(axis);
+      if ((source_type == F16 || source_type == BF16) && n >= 1024 &&
+          n <= std::numeric_limits<int32_t>::max() && k >= 1 && k <= 16) {
+        HloComputation* comp = topk->parent();
+        Shape source_values = ShapeUtil::ChangeElementType(
+            topk->shape().tuple_shapes(0), source_type);
+        Shape result_shape = ShapeUtil::MakeTupleShape(
+            {source_values, topk->shape().tuple_shapes(1)});
+        HloInstruction* selected =
+            comp->AddInstruction(HloInstruction::CreateCustomCall(
+                result_shape, {source}, topk->to_apply(), "__gpu$TopK", "",
+                CustomCallApiVersion::API_VERSION_TYPED_FFI));
+        selected->set_raw_backend_config_string(
+            topk->raw_backend_config_string());
+        HloInstruction* values = comp->AddInstruction(
+            HloInstruction::CreateGetTupleElement(source_values, selected, 0));
+        HloInstruction* values_f32 =
+            comp->AddInstruction(HloInstruction::CreateConvert(
+                topk->shape().tuple_shapes(0), values));
+        HloInstruction* indices =
+            comp->AddInstruction(HloInstruction::CreateGetTupleElement(
+                topk->shape().tuple_shapes(1), selected, 1));
+        return ReplaceInstruction(
+            topk, comp->AddInstruction(
+                      HloInstruction::CreateTuple({values_f32, indices})));
+      }
     }
 
     if (auto small_topk = SmallBufferOptimization(topk, is_cuda);

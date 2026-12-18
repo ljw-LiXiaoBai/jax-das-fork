@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -215,6 +219,321 @@ std::optional<SortComputationAnalysis> AnalyzeSortOp(
   return SortComputationAnalysis{
       sort_analysis->key_operand, sort_analysis->descending,
       sort_analysis->sort_order, sort_key_type, sort_value_type};
+}
+
+// A prefix of a sorted array can be selected by retaining that prefix from each contiguous chunk and sorting the concatenated candidates.
+struct SortPrefix {
+  int64_t k;
+  std::vector<std::pair<HloInstruction*, int64_t>> slices;
+};
+
+std::optional<SortPrefix> FindSortPrefix(const HloSortInstruction* sort) {
+  const Shape& shape = sort->operand(0)->shape();
+  int64_t rank = shape.dimensions().size();
+  if (rank < 1 || rank > 2 || shape.is_dynamic() ||
+      sort->sort_dimension() != rank - 1 || sort->IsRoot() ||
+      !sort->control_predecessors().empty() ||
+      !sort->control_successors().empty()) {
+    return std::nullopt;
+  }
+  SortPrefix prefix{0, {}};
+  auto add_slices = [&](const HloInstruction* value, int64_t index) {
+    if (value->IsRoot() || !value->control_predecessors().empty() ||
+        !value->control_successors().empty())
+      return false;
+    for (HloInstruction* user : value->users()) {
+      if (user->opcode() != HloOpcode::kSlice) return false;
+      for (int64_t d = 0; d < rank; ++d) {
+        if (user->slice_starts(d) != 0 || user->slice_strides(d) != 1 ||
+            (d != rank - 1 && user->slice_limits(d) != shape.dimensions(d))) {
+          return false;
+        }
+      }
+      prefix.k = std::max(prefix.k, user->slice_limits(rank - 1));
+      prefix.slices.emplace_back(user, index);
+    }
+    return true;
+  };
+  if (sort->operand_count() == 1) {
+    if (!add_slices(sort, 0)) return std::nullopt;
+  } else {
+    for (HloInstruction* user : sort->users()) {
+      if (user->opcode() != HloOpcode::kGetTupleElement ||
+          !add_slices(user, user->tuple_index())) {
+        return std::nullopt;
+      }
+    }
+  }
+  if (prefix.slices.empty()) return std::nullopt;
+  return prefix;
+}
+
+// Defined below; floating-point splitting must retain the backend ordering of an operation that would actually use radix sort.
+bool IsCubCompatibleSort(const se::DeviceDescription& device_description,
+                         const HloSortInstruction* sort_op);
+
+// The bounds limit extra launches and candidate storage.
+std::optional<SortPrefix> GetGfx936SortPrefix(
+    const se::DeviceDescription& device, HloSortInstruction* sort) {
+  const auto* rocm_cc =
+      device.gpu_compute_capability().rocm_compute_capability();
+  if (rocm_cc == nullptr || rocm_cc->gfx_version() != "gfx936" ||
+      SortRewriter::SortMode() != SortRewriter::Mode::kAuto ||
+      (sort->operand_count() != 1 && sort->operand_count() != 2)) {
+    return std::nullopt;
+  }
+  auto analysis = AnalyzeSortOp(*sort);
+  if (!analysis.has_value() ||
+      analysis->sort_order != SortOrderType::kDefaultOrder) {
+    return std::nullopt;
+  }
+  const auto* compare =
+      Cast<HloCompareInstruction>(sort->to_apply()->root_instruction());
+  if (compare->direction() != ComparisonDirection::kLt &&
+      compare->direction() != ComparisonDirection::kGt)
+    return std::nullopt;
+  PrimitiveType key_type =
+      sort->operand(analysis->key_operand)->shape().element_type();
+
+  if (key_type != S32 && key_type != U32 && key_type != F32 &&
+      key_type != F16) {
+    return std::nullopt;
+  }
+  // Only stable pair sorts have a defined payload order for equal keys.
+  if (sort->operand_count() == 2 && !sort->is_stable()) return std::nullopt;
+  for (HloInstruction* operand : sort->operands()) {
+    if (operand->shape().is_dynamic()) return std::nullopt;
+  }
+  auto prefix = FindSortPrefix(sort);
+  if (!prefix.has_value() || prefix->k <= 16 || prefix->k > 64) {
+    return std::nullopt;
+  }
+  if (key_type == F32 && !IsCubCompatibleSort(device, sort))
+    return std::nullopt;
+  const Shape& shape = sort->operand(0)->shape();
+  int64_t n = shape.dimensions().back();
+  int64_t batch = ShapeUtil::ElementsIn(shape) / n;
+  // A single long FP32 row already uses efficient device-wide radix sort; splitting it adds launches and regressed the neighboring-shape sweep.
+  if (key_type == F32 && batch == 1) return std::nullopt;
+  if (n < 8192 || n > 262144 || batch < 1 || batch > 64 ||
+      ShapeUtil::ElementsIn(shape) > 4194304) {
+    return std::nullopt;
+  }
+  return prefix;
+}
+
+// Pack a total-order F16 key and its original ordinal into one S32 key.
+absl::StatusOr<HloSortInstruction*> PackF16SortPrefix(
+    HloSortInstruction* sort, const SortPrefix& prefix) {
+  auto analysis = AnalyzeSortOp(*sort);
+  TF_RET_CHECK(analysis.has_value());
+  const auto* compare =
+      Cast<HloCompareInstruction>(sort->to_apply()->root_instruction());
+  int64_t key_index = analysis->key_operand;
+  if (sort->operand_count() != 2 || analysis->key_type != F16 ||
+      compare->order() != ComparisonOrder::kTotal ||
+      sort->operand(0)->shape().dimensions().back() >= 65536) {
+    return sort;
+  }
+  HloInstruction* ordinal = sort->mutable_operand(1 - key_index);
+  if (ordinal->opcode() != HloOpcode::kIota ||
+      ordinal->shape().element_type() != S32 ||
+      Cast<HloIotaInstruction>(ordinal)->iota_dimension() !=
+          sort->sort_dimension()) {
+    return sort;
+  }
+  HloComputation* comp = sort->parent();
+  Shape shape = ordinal->shape();
+  auto constant = [&](int32_t value, const Shape& target) {
+    HloInstruction* scalar = comp->AddInstruction(
+        HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(value)));
+    return comp->AddInstruction(
+        HloInstruction::CreateBroadcast(target, scalar, {}));
+  };
+  auto binary = [&](HloOpcode op, HloInstruction* a, HloInstruction* b) {
+    return comp->AddInstruction(
+        HloInstruction::CreateBinary(a->shape(), op, a, b));
+  };
+  auto ones_complement = [&](HloInstruction* bits) {
+    return binary(
+        HloOpcode::kXor,
+        binary(HloOpcode::kAnd, bits, constant(0x7fffffff, bits->shape())),
+        binary(HloOpcode::kShiftRightArithmetic, bits,
+               constant(31, bits->shape())));
+  };
+  HloInstruction* raw =
+      comp->AddInstruction(HloInstruction::CreateBitcastConvert(
+          ShapeUtil::ChangeElementType(shape, U16),
+          sort->mutable_operand(key_index)));
+  HloInstruction* wide =
+      comp->AddInstruction(HloInstruction::CreateConvert(shape, raw));
+  HloInstruction* ordered =
+      ones_complement(binary(HloOpcode::kShiftLeft, wide, constant(16, shape)));
+  HloInstruction* low = ordinal;
+  if (analysis->descending)
+    low = binary(HloOpcode::kXor, low, constant(65535, shape));
+  HloInstruction* packed =
+      binary(HloOpcode::kOr,
+             binary(HloOpcode::kAnd, ordered, constant(-65536, shape)), low);
+  HloComputation::Builder builder("f16_ordinal_comparator");
+  HloInstruction* lhs = builder.AddInstruction(
+      HloInstruction::CreateParameter(0, ShapeUtil::MakeShape(S32, {}), "lhs"));
+  HloInstruction* rhs = builder.AddInstruction(
+      HloInstruction::CreateParameter(1, ShapeUtil::MakeShape(S32, {}), "rhs"));
+  HloInstruction* root = builder.AddInstruction(HloInstruction::CreateCompare(
+      ShapeUtil::MakeShape(PRED, {}), lhs, rhs,
+      analysis->descending ? ComparisonDirection::kGt
+                           : ComparisonDirection::kLt));
+  HloComputation* comparator =
+      comp->parent()->AddEmbeddedComputation(builder.Build(root));
+  auto* packed_sort =
+      Cast<HloSortInstruction>(comp->AddInstruction(HloInstruction::CreateSort(
+          shape, sort->sort_dimension(), {packed}, comparator,
+          /*is_stable=*/false)));
+  packed_sort->set_metadata(sort->metadata());
+  for (const auto& [slice, output_index] : prefix.slices) {
+    Shape selected_shape = ShapeUtil::ChangeElementType(slice->shape(), S32);
+    HloInstruction* selected = comp->AddInstruction(HloInstruction::CreateSlice(
+        selected_shape, packed_sort, slice->slice_starts(),
+        slice->slice_limits(), slice->slice_strides()));
+    HloInstruction* result;
+    if (output_index == key_index) {
+      HloInstruction* bits =
+          binary(HloOpcode::kShiftRightLogical, ones_complement(selected),
+                 constant(16, selected_shape));
+      HloInstruction* half_bits =
+          comp->AddInstruction(HloInstruction::CreateConvert(
+              ShapeUtil::ChangeElementType(selected_shape, U16), bits));
+      result = comp->AddInstruction(
+          HloInstruction::CreateBitcastConvert(slice->shape(), half_bits));
+    } else {
+      HloInstruction* indices = selected;
+      if (analysis->descending)
+        indices =
+            binary(HloOpcode::kXor, indices, constant(65535, selected_shape));
+      result =
+          binary(HloOpcode::kAnd, indices, constant(65535, selected_shape));
+    }
+    // Remove the old sort explicitly after all its output slices are replaced; recursive dead-operand removal here could invalidate `sort` mid-rewrite.
+    ABSL_ASSIGN_OR_RETURN(
+        bool replaced,
+        comp->ReplaceInstruction(slice, result, /*preserve_sharding=*/true,
+                                 /*relay_control_dependency=*/true,
+                                 /*remove_unused_operands=*/false));
+    TF_RET_CHECK(replaced);
+  }
+  std::vector<HloInstruction*> users(sort->users().begin(),
+                                     sort->users().end());
+  for (HloInstruction* user : users) {
+    TF_RET_CHECK(user->user_count() == 0);
+    ABSL_RETURN_IF_ERROR(comp->RemoveInstruction(user));
+  }
+  ABSL_RETURN_IF_ERROR(comp->RemoveInstruction(sort));
+  return packed_sort;
+}
+
+absl::StatusOr<std::vector<HloSortInstruction*>> SplitSortPrefix(
+    HloSortInstruction* sort, const SortPrefix& prefix) {
+  HloComputation* comp = sort->parent();
+  const Shape input_shape = sort->operand(0)->shape();
+  int64_t rank = input_shape.dimensions().size();
+  int64_t n = input_shape.dimensions().back();
+  int64_t batch = ShapeUtil::ElementsIn(input_shape) / n;
+  auto analysis = AnalyzeSortOp(*sort);
+  TF_RET_CHECK(analysis.has_value());
+  int64_t chunk = analysis->key_type == F32 ? 4096 : 1024;
+  int64_t full_chunks = n / chunk;
+  int64_t remainder = n % chunk;
+  std::vector<HloSortInstruction*> created;
+  auto add_sort = [&](const std::vector<HloInstruction*>& operands) {
+    std::vector<Shape> shapes;
+    for (HloInstruction* operand : operands) shapes.push_back(operand->shape());
+    Shape shape =
+        shapes.size() == 1 ? shapes[0] : ShapeUtil::MakeTupleShape(shapes);
+    auto* result = Cast<HloSortInstruction>(
+        comp->AddInstruction(HloInstruction::CreateSort(
+            shape, 1, operands, sort->to_apply(), sort->is_stable())));
+    result->set_metadata(sort->metadata());
+    created.push_back(result);
+    return result;
+  };
+  auto result_array = [&](HloSortInstruction* result,
+                          int64_t index) -> HloInstruction* {
+    if (result->operand_count() == 1) return result;
+    return comp->AddInstruction(HloInstruction::CreateGetTupleElement(
+        result->shape().tuple_shapes(index), result, index));
+  };
+  auto select_part = [&](int64_t start, int64_t width, int64_t rows,
+                         int64_t local_n, int64_t local_k) {
+    std::vector<HloInstruction*> operands;
+    for (HloInstruction* input : sort->operands()) {
+      PrimitiveType type = input->shape().element_type();
+      std::vector<int64_t> starts(rank, 0),
+          limits(input_shape.dimensions().begin(),
+                 input_shape.dimensions().end());
+      std::vector<int64_t> strides(rank, 1);
+      starts.back() = start;
+      limits.back() = start + width;
+      Shape part_shape = input->shape();
+      part_shape.set_dimensions(rank - 1, width);
+      HloInstruction* part = comp->AddInstruction(HloInstruction::CreateSlice(
+          part_shape, input, starts, limits, strides));
+      operands.push_back(comp->AddInstruction(HloInstruction::CreateReshape(
+          ShapeUtil::MakeShape(type, {rows, local_n}), part)));
+    }
+    HloSortInstruction* local_sort = add_sort(operands);
+    std::vector<HloInstruction*> selected;
+    for (int64_t i = 0; i < sort->operand_count(); ++i) {
+      PrimitiveType type = operands[i]->shape().element_type();
+      HloInstruction* slice = comp->AddInstruction(HloInstruction::CreateSlice(
+          ShapeUtil::MakeShape(type, {rows, local_k}),
+          result_array(local_sort, i), {0, 0}, {rows, local_k}, {1, 1}));
+      selected.push_back(comp->AddInstruction(HloInstruction::CreateReshape(
+          ShapeUtil::MakeShape(type, {batch, rows / batch * local_k}), slice)));
+    }
+    return selected;
+  };
+  std::vector<HloInstruction*> candidates =
+      select_part(0, full_chunks * chunk, batch * full_chunks, chunk, prefix.k);
+  if (remainder != 0) {
+    // Sort the actual tail rather than introducing a sentinel: every bit pattern, including negative NaNs, remains a valid input value.
+    std::vector<HloInstruction*> tail =
+        select_part(full_chunks * chunk, remainder, batch, remainder,
+                    std::min(prefix.k, remainder));
+    for (int64_t i = 0; i < sort->operand_count(); ++i) {
+      Shape merged = candidates[i]->shape();
+      merged.set_dimensions(
+          1, merged.dimensions(1) + tail[i]->shape().dimensions(1));
+      candidates[i] = comp->AddInstruction(HloInstruction::CreateConcatenate(
+          merged, {candidates[i], tail[i]}, 1));
+    }
+  }
+  HloSortInstruction* final_sort = add_sort(candidates);
+  std::vector<HloInstruction*> results;
+  for (int64_t i = 0; i < sort->operand_count(); ++i) {
+    HloInstruction* value = result_array(final_sort, i);
+    if (rank == 1) {
+      value = comp->AddInstruction(HloInstruction::CreateReshape(
+          ShapeUtil::MakeShape(value->shape().element_type(),
+                               {value->shape().dimensions(1)}),
+          value));
+    }
+    results.push_back(value);
+  }
+  for (const auto& [slice, index] : prefix.slices) {
+    ABSL_RETURN_IF_ERROR(
+        slice->ReplaceOperandWithDifferentShape(0, results[index]));
+  }
+  if (sort->operand_count() > 1) {
+    std::vector<HloInstruction*> users(sort->users().begin(),
+                                       sort->users().end());
+    for (HloInstruction* user : users) {
+      TF_RET_CHECK(user->user_count() == 0);
+      ABSL_RETURN_IF_ERROR(comp->RemoveInstruction(user));
+    }
+  }
+  ABSL_RETURN_IF_ERROR(comp->RemoveInstruction(sort));
+  return created;
 }
 
 // Returns whether the sort operation is supported by CUB.
@@ -610,7 +929,42 @@ bool ShouldRewriteCompatibleSort(
     return false;
   }
 
+  if (SortRewriter::SortMode() == SortRewriter::Mode::kAuto &&
+      num_elements > 1024 && num_elements <= 4096) {
+    const auto* rocm_cc =
+        device_description.gpu_compute_capability().rocm_compute_capability();
+    if (rocm_cc != nullptr && rocm_cc->gfx_version() == "gfx936") {
+      auto analysis = AnalyzeSortOp(*sort_op);
+      if (analysis.has_value()) {
+        PrimitiveType key_type =
+            sort_op->operand(analysis->key_operand)->shape().element_type();
+        auto prefix = FindSortPrefix(sort_op);
+        int64_t batch = ShapeUtil::ElementsIn(operand_shape) / num_elements;
+        if ((key_type == S32 || key_type == U32) && prefix.has_value() &&
+            prefix->k > 16 && prefix->k <= 64 && batch > 0 && batch <= 64) {
+          // A small candidate set is cheaper with generated comparison sort.
+          return false;
+        }
+      }
+    }
+  }
+
   if (SortRewriter::SortMode() == SortRewriter::Mode::kAuto) {
+    // Short segments of 32-bit integer keys are faster with the generated comparison sort on gfx936.
+    if (const auto* rocm_cc = device_description.gpu_compute_capability()
+                                  .rocm_compute_capability();
+        rocm_cc != nullptr && rocm_cc->gfx_version() == "gfx936" &&
+        num_elements <= 1024) {
+      // The first operand need not be the sort key.
+      std::optional<SortComputationAnalysis> analysis = AnalyzeSortOp(*sort_op);
+      if (analysis.has_value()) {
+        PrimitiveType key_type =
+            sort_op->operand(analysis->key_operand)->shape().element_type();
+        if (key_type == S32 || key_type == U32) {
+          return false;
+        }
+      }
+    }
     if (auto* cuda_cc = device_description.gpu_compute_capability()
                             .cuda_compute_capability()) {
       int bitwidth = primitive_util::BitWidth(operand_shape.element_type());
@@ -901,6 +1255,32 @@ absl::StatusOr<bool> SortRewriter::RunOnInstruction(
 absl::StatusOr<bool> SortRewriter::RunOnComputation(
     HloComputation* computation,
     DebugOptions::DevicelessCubMode deviceless_cub_mode) {
+  bool changed = false;
+  // Visit a snapshot: splitting adds HLO instructions to the computation.
+  if (!is_deviceless_) {
+    std::vector<HloSortInstruction*> original_sorts;
+    for (HloInstruction* inst : computation->MakeInstructionPostOrder()) {
+      if (auto* sort = DynCast<HloSortInstruction>(inst))
+        original_sorts.push_back(sort);
+    }
+    for (HloSortInstruction* sort : original_sorts) {
+      auto prefix = GetGfx936SortPrefix(device_description_, sort);
+      if (!prefix.has_value()) continue;
+      ABSL_ASSIGN_OR_RETURN(sort, PackF16SortPrefix(sort, *prefix));
+      prefix = FindSortPrefix(sort);
+      TF_RET_CHECK(prefix.has_value());
+      auto analysis = AnalyzeSortOp(*sort);
+      ABSL_ASSIGN_OR_RETURN(auto created, SplitSortPrefix(sort, *prefix));
+      // Preserve radix-sort floating ordering even on a small tail.
+      if (analysis->key_type == F32) {
+        for (HloSortInstruction* part : created) {
+          ABSL_ASSIGN_OR_RETURN(bool rewritten, RunOnInstruction(part));
+          changed |= rewritten;
+        }
+      }
+      changed = true;
+    }
+  }
   std::vector<HloSortInstruction*> sort_ops;
   for (auto* inst : computation->instructions()) {
     HloSortInstruction* sort = DynCast<HloSortInstruction>(inst);
@@ -916,7 +1296,6 @@ absl::StatusOr<bool> SortRewriter::RunOnComputation(
     }
   }
 
-  bool changed = false;
   for (auto* sort : sort_ops) {
     ABSL_ASSIGN_OR_RETURN(bool result, RunOnInstruction(sort));
     changed |= result;

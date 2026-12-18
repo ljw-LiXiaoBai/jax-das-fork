@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,6 +19,8 @@ limitations under the License.
 
 #include <cstdint>
 
+#include "xla/types.h"
+
 #include "xla/stream_executor/rocm/topk_kernel_rocm_common.cu.h"
 
 namespace stream_executor::rocm {
@@ -30,5 +36,19 @@ REGISTER_TOPK_KERNEL(2, float, uint32_t);
 REGISTER_TOPK_KERNEL(4, float, uint32_t);
 REGISTER_TOPK_KERNEL(8, float, uint32_t);
 REGISTER_TOPK_KERNEL(16, float, uint32_t);
+
+
+// F16 is used when TopkSpecializer sinks an exact F16-to-F32 conversion.
+using xla::half;
+REGISTER_TOPK_KERNEL(1, half, uint16_t);
+REGISTER_TOPK_KERNEL(2, half, uint16_t);
+REGISTER_TOPK_KERNEL(4, half, uint16_t);
+REGISTER_TOPK_KERNEL(8, half, uint16_t);
+REGISTER_TOPK_KERNEL(16, half, uint16_t);
+REGISTER_TOPK_KERNEL(1, half, uint32_t);
+REGISTER_TOPK_KERNEL(2, half, uint32_t);
+REGISTER_TOPK_KERNEL(4, half, uint32_t);
+REGISTER_TOPK_KERNEL(8, half, uint32_t);
+REGISTER_TOPK_KERNEL(16, half, uint32_t);
 
 }  // namespace stream_executor::rocm
