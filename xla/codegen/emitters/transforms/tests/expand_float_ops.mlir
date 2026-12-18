@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 // Copyright 2026 The OpenXLA Authors. All Rights Reserved.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -219,3 +223,59 @@ module {
 // CHECK-LABEL: @minimumf_f8
 // CHECK-NOT: arith.minimumf {{.*}}f8E4M3FN
 // CHECK: arith.minimumf {{.*}} : f32
+
+// -----
+
+module {
+  func.func @sigmoid_rcp_f32(%arg0: f32) -> f32 {
+    %one = arith.constant 1.0 : f32
+    %neg = arith.negf %arg0 : f32
+    %exp = math.exp %neg : f32
+    %den = arith.addf %exp, %one : f32
+    %ret = arith.divf %one, %den : f32
+    return %ret : f32
+  }
+}
+
+// CHECK-LABEL: @sigmoid_rcp_f32
+// CHECK: arith.divf {{.*}} : f32
+// CHECK-NOT: fastmath<arcp,afn>
+
+// -----
+
+module {
+  func.func @sigmoid_rcp_bf16(%arg0: bf16) -> bf16 {
+    %one = arith.constant 1.0 : f32
+    %neg = arith.negf %arg0 : bf16
+    %exp = math.exp %neg : bf16
+    %ext = arith.extf %exp : bf16 to f32
+    %den = arith.addf %one, %ext : f32
+    %div = arith.divf %one, %den : f32
+    %ret = arith.truncf %div : f32 to bf16
+    return %ret : bf16
+  }
+}
+
+// CHECK-LABEL: @sigmoid_rcp_bf16
+// CHECK: arith.mulf
+// CHECK: arith.divf {{.*}} fastmath<arcp,afn> : f32
+// CHECK: arith.mulf
+// CHECK: arith.truncf
+
+// -----
+
+module {
+  func.func @sigmoid_rcp_bf16_kept_f32(%arg0: bf16) -> f32 {
+    %one = arith.constant 1.0 : f32
+    %neg = arith.negf %arg0 : bf16
+    %exp = math.exp %neg : bf16
+    %ext = arith.extf %exp : bf16 to f32
+    %den = arith.addf %one, %ext : f32
+    %ret = arith.divf %one, %den : f32
+    return %ret : f32
+  }
+}
+
+// CHECK-LABEL: @sigmoid_rcp_bf16_kept_f32
+// CHECK: arith.divf {{.*}} : f32
+// CHECK-NOT: fastmath<arcp,afn>

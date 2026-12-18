@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -117,6 +121,95 @@ struct RewriteErf32Pattern : public mlir::OpRewritePattern<mlir::math::ErfOp> {
     rewriter.replaceOpWithNewOp<SelectOp>(op, saturates, saturated_value,
                                           poly_result);
 
+    return mlir::success();
+  }
+};
+
+// Marks widened low-precision sigmoid reciprocal `1.0f / (1.0f + extf(exp))` with afn|arcp and 2^-24 scaling so GPU emits a subnormal-safe hardware rcp.
+struct RewriteSigmoidReciprocalPattern
+    : public mlir::OpRewritePattern<ma::DivFOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  static bool IsFloatOne(Value v) {
+    auto cst = v.getDefiningOp<ma::ConstantFloatOp>();
+    return cst && cst.value().isExactlyValue(1.0);
+  }
+
+  static bool IsLowPrecisionType(mlir::Type type) {
+    return type.isBF16() || type.isF16();
+  }
+
+  static bool IsWidenedLowPrecision(Value v) {
+    auto ext = v.getDefiningOp<ma::ExtFOp>();
+    return ext && IsLowPrecisionType(ext.getIn().getType());
+  }
+
+  static bool IsWidenedLowPrecisionExp(Value v) {
+    auto ext = v.getDefiningOp<ma::ExtFOp>();
+    return ext && IsLowPrecisionType(ext.getIn().getType()) &&
+           ext.getIn().getDefiningOp<mlir::math::ExpOp>() != nullptr;
+  }
+
+  // Require all users to narrow back to BF16/F16 so F32 callers stay bit-exact.
+  static bool NarrowsToLowPrecision(Value v, int depth = 0) {
+    if (v.use_empty()) {
+      return false;
+    }
+    for (mlir::Operation* user : v.getUsers()) {
+      if (auto trunc = mlir::dyn_cast<ma::TruncFOp>(user)) {
+        if (!IsLowPrecisionType(trunc.getType())) {
+          return false;
+        }
+        continue;
+      }
+      if (depth < 2) {
+        if (auto mul = mlir::dyn_cast<ma::MulFOp>(user)) {
+          Value other = mul.getLhs() == v ? mul.getRhs() : mul.getLhs();
+          if (IsWidenedLowPrecision(other) &&
+              NarrowsToLowPrecision(mul.getResult(), depth + 1)) {
+            continue;
+          }
+        }
+      }
+      return false;
+    }
+    return true;
+  }
+
+  mlir::LogicalResult matchAndRewrite(
+      ma::DivFOp op, mlir::PatternRewriter& rewriter) const override {
+    if (!op.getType().isF32()) {
+      return rewriter.notifyMatchFailure(op, "not a scalar f32 divf");
+    }
+    constexpr auto kFastRcp =
+        ma::FastMathFlags::afn | ma::FastMathFlags::arcp;
+    if (mlir::arith::bitEnumContainsAll(op.getFastmath(), kFastRcp)) {
+      return rewriter.notifyMatchFailure(op, "already has afn|arcp");
+    }
+    if (!IsFloatOne(op.getLhs())) {
+      return rewriter.notifyMatchFailure(op, "numerator is not 1.0f");
+    }
+    auto add = op.getRhs().getDefiningOp<ma::AddFOp>();
+    if (!add) {
+      return rewriter.notifyMatchFailure(op, "denominator is not addf");
+    }
+    bool matches =
+        (IsFloatOne(add.getLhs()) && IsWidenedLowPrecisionExp(add.getRhs())) ||
+        (IsFloatOne(add.getRhs()) && IsWidenedLowPrecisionExp(add.getLhs()));
+    if (!matches) {
+      return rewriter.notifyMatchFailure(op, "denominator is not 1 + exp");
+    }
+    if (!NarrowsToLowPrecision(op.getResult())) {
+      return rewriter.notifyMatchFailure(op, "result not narrowed to bf16/f16");
+    }
+    // Scale by 2^-24 before hardware rcp so den in [2^126, FLT_MAX] stays normal during rcp and rounds subnormals accurately on the final multiply.
+    mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
+    Value scale = ma::ConstantFloatOp::create(
+        b, rewriter.getF32Type(), llvm::APFloat(0x1p-24f));
+    Value scaled_den = ma::MulFOp::create(b, op.getRhs(), scale);
+    Value scaled_rcp = ma::DivFOp::create(
+        b, op.getLhs(), scaled_den, op.getFastmath() | kFastRcp);
+    rewriter.replaceOpWithNewOp<ma::MulFOp>(op, scaled_rcp, scale);
     return mlir::success();
   }
 };
@@ -708,6 +801,8 @@ class ExpandFloatOpsPass
                  RewriteMinMaxFPattern<ma::MaxNumFOp>,
                  RewriteMinMaxFPattern<ma::MinNumFOp>>(&getContext());
     if (approximate_tanh_) {
+      patterns.add<RewriteSigmoidReciprocalPattern>(&getContext(),
+                                                    /*benefit=*/2);
       mlir::populatePolynomialApproximateTanhPattern(patterns);
     }
     patterns.add<RewriteErf32Pattern>(&getContext());

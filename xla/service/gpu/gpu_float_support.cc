@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -175,9 +179,19 @@ bool GpuFloatSupport::IsSupported(const HloInstruction& hlo) const {
       }
       return false;
     case HloOpcode::kAbs:
+    case HloOpcode::kNegate:
+      if (LowPrecisionType() == BF16) {
+        if (compute_capability_.rocm_compute_capability() != nullptr) {
+          return true;
+        }
+        auto* cuda_compute_capability =
+            compute_capability_.cuda_compute_capability();
+        return cuda_compute_capability != nullptr &&
+               cuda_compute_capability->IsAtLeastAmpere();
+      }
+      return false;
     case HloOpcode::kMaximum:
     case HloOpcode::kMinimum:
-    case HloOpcode::kNegate:
       if (LowPrecisionType() == BF16) {
         auto* cuda_compute_capability =
             compute_capability_.cuda_compute_capability();
