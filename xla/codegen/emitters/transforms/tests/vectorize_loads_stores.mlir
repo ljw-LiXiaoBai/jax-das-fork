@@ -803,3 +803,54 @@ func.func @vectorize_atomic_rmw_xchg_bf16(%in: tensor<64xbf16>,
 // CHECK-HOPPER:       xla.atomic_rmw
 // CHECK-HOPPER-NEXT:    ^bb0(%{{.*}}: vector<8xbf16>):
 // CHECK-HOPPER-NEXT:      xla.yield %[[READ]] : vector<8xbf16>
+
+// -----
+
+#map_ch0 = #xla.indexing_map<"(d0)[s0] -> (d0 * 128 + s0), domain: d0 in [0, 7], s0 in [0, 3]">
+#map_ch1 = #xla.indexing_map<"(d0)[s0] -> (d0 * 128 + s0 + 64), domain: d0 in [0, 7], s0 in [0, 3]">
+func.func @chained_disjoint_inserts(%in: tensor<1024xf32>,
+    %out: tensor<1024xf32>, %row: index) -> tensor<1024xf32> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %loop = scf.for %j = %c0 to %c4 step %c1 iter_args(%iter = %out)
+      -> tensor<1024xf32> {
+    %i0 = xla.apply_indexing #map_ch0(%row)[%j]
+    %i1 = xla.apply_indexing #map_ch1(%row)[%j]
+    %v0 = tensor.extract %in[%i0] : tensor<1024xf32>
+    %v1 = tensor.extract %in[%i1] : tensor<1024xf32>
+    %t0 = tensor.insert %v0 into %iter[%i0] : tensor<1024xf32>
+    %t1 = tensor.insert %v1 into %t0[%i1] : tensor<1024xf32>
+    scf.yield %t1 : tensor<1024xf32>
+  }
+  return %loop : tensor<1024xf32>
+}
+// CHECK-LABEL: @chained_disjoint_inserts
+// CHECK-COUNT-2: vector.transfer_read
+// CHECK-NOT:     tensor.insert
+// CHECK-COUNT-2: vector.transfer_write
+
+// -----
+
+#map_ov0 = #xla.indexing_map<"(d0)[s0] -> (d0 * 128 + s0), domain: d0 in [0, 7], s0 in [0, 3]">
+#map_ov1 = #xla.indexing_map<"(d0)[s0] -> (d0 * 128 + s0 + 2), domain: d0 in [0, 7], s0 in [0, 3]">
+func.func @chained_overlapping_inserts(%in: tensor<1024xf32>,
+    %out: tensor<1024xf32>, %row: index) -> tensor<1024xf32> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %loop = scf.for %j = %c0 to %c4 step %c1 iter_args(%iter = %out)
+      -> tensor<1024xf32> {
+    %i0 = xla.apply_indexing #map_ov0(%row)[%j]
+    %i1 = xla.apply_indexing #map_ov1(%row)[%j]
+    %v0 = tensor.extract %in[%i0] : tensor<1024xf32>
+    %v1 = tensor.extract %in[%i1] : tensor<1024xf32>
+    %t0 = tensor.insert %v0 into %iter[%i0] : tensor<1024xf32>
+    %t1 = tensor.insert %v1 into %t0[%i1] : tensor<1024xf32>
+    scf.yield %t1 : tensor<1024xf32>
+  }
+  return %loop : tensor<1024xf32>
+}
+// CHECK-LABEL: @chained_overlapping_inserts
+// CHECK-NOT:   vector.transfer_write
+// CHECK:       tensor.insert

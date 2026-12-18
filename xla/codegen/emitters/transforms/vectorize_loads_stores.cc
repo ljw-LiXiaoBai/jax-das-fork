@@ -344,6 +344,42 @@ struct VectorizeLoad : mlir::OpRewritePattern<mlir::tensor::ExtractOp> {
   const DeviceSpec& device_spec_;
 };
 
+// Return true when two 1D insert indices differ by a constant >= vector_size, proving vectorized slices disjoint.
+bool AreVectorSlicesDisjoint(Value idx_a, Value idx_b, int64_t vector_size) {
+  auto app_a = mlir::dyn_cast_or_null<ApplyIndexingOp>(idx_a.getDefiningOp());
+  auto app_b = mlir::dyn_cast_or_null<ApplyIndexingOp>(idx_b.getDefiningOp());
+  if (app_a && app_b && app_a->getNumResults() == 1 &&
+      app_b->getNumResults() == 1 &&
+      app_a.getOperands() == app_b.getOperands()) {
+    SymbolicExpr diff =
+        (app_a.getSymbolicMap().GetResult(0) -
+         app_b.getSymbolicMap().GetResult(0))
+            .Canonicalize();
+    if (diff.GetType() == SymbolicExprType::kConstant) {
+      int64_t delta = diff.GetValue();
+      return delta >= vector_size || delta <= -vector_size;
+    }
+  }
+  auto check_addi = [&](Value sum_val, Value base_val) {
+    auto add = mlir::dyn_cast_or_null<arith::AddIOp>(sum_val.getDefiningOp());
+    if (!add) {
+      return false;
+    }
+    Value other = nullptr;
+    if (add.getLhs() == base_val) {
+      other = add.getRhs();
+    } else if (add.getRhs() == base_val) {
+      other = add.getLhs();
+    }
+    if (!other) {
+      return false;
+    }
+    auto cst = mlir::getConstantIntValue(other);
+    return cst.has_value() && (*cst >= vector_size || *cst <= -vector_size);
+  };
+  return check_addi(idx_a, idx_b) || check_addi(idx_b, idx_a);
+}
+
 // Verifies that the insertions happening in the loop can all safely be batched
 // in the end.
 bool IsConflictFree(mlir::Operation* op, Value destination) {
@@ -354,6 +390,26 @@ bool IsConflictFree(mlir::Operation* op, Value destination) {
   // The destination must be one of the loop's block arguments, and the
   // destination must be the argument's only use.
   auto bbarg = mlir::dyn_cast<mlir::BlockArgument>(destination);
+  return bbarg && bbarg.hasOneUse() &&
+         bbarg.getOwner()->getParentOp() == op->getParentOp();
+}
+
+// Verify `op` tails a single-use tensor.insert chain on a loop iter_arg and is disjoint from earlier inserts.
+bool IsInsertChainConflictFree(mlir::tensor::InsertOp op, int64_t vector_size) {
+  if (!op->hasOneUse() || !mlir::isa<scf::YieldOp>(*op->user_begin())) {
+    return false;
+  }
+  Value cur = op.getDest();
+  while (auto prev = cur.getDefiningOp<mlir::tensor::InsertOp>()) {
+    if (!prev->hasOneUse() || prev->getParentOp() != op->getParentOp() ||
+        prev.getIndices().size() != 1 || op.getIndices().size() != 1 ||
+        !AreVectorSlicesDisjoint(prev.getIndices().front(),
+                                 op.getIndices().front(), vector_size)) {
+      return false;
+    }
+    cur = prev.getDest();
+  }
+  auto bbarg = mlir::dyn_cast<mlir::BlockArgument>(cur);
   return bbarg && bbarg.hasOneUse() &&
          bbarg.getOwner()->getParentOp() == op->getParentOp();
 }
@@ -481,12 +537,12 @@ struct VectorizeStore : mlir::OpRewritePattern<mlir::tensor::InsertOp> {
     if (!loop) {
       return rewriter.notifyMatchFailure(op, "no loop found");
     }
-    if (!IsConflictFree(op, op.getDest())) {
-      return rewriter.notifyMatchFailure(op, "write may be read back by loop");
-    }
     auto vector_type = GetVectorType(op.getDest().getType(), loop);
     if (!vector_type) {
       return rewriter.notifyMatchFailure(op, "loop is not vectorizable");
+    }
+    if (!IsInsertChainConflictFree(op, vector_type.getNumElements())) {
+      return rewriter.notifyMatchFailure(op, "write may be read back by loop");
     }
 
     // Disable vectorization for the data types that result in sub-byte vector
@@ -522,6 +578,8 @@ struct VectorizeStore : mlir::OpRewritePattern<mlir::tensor::InsertOp> {
       return llvm::SmallVector<Value>{insert_op.getResult()};
     };
     int result_index = op->use_begin()->getOperandNumber();
+    bool is_chained = op.getDest().getDefiningOp<mlir::tensor::InsertOp>() !=
+                      nullptr;
     auto new_for = *loop.replaceWithAdditionalYields(
         rewriter, init,
         /*replaceInitOperandUsesInLoop=*/false, yield_fn);
@@ -530,10 +588,17 @@ struct VectorizeStore : mlir::OpRewritePattern<mlir::tensor::InsertOp> {
     rewriter.replaceOp(op, op.getDest());
 
     auto filled_vector = new_for->getResults().back();
+    Value loop_result = new_for->getResult(result_index);
+    Value write_dest =
+        is_chained ? loop_result : new_for.getInits()[result_index];
     auto written = mlir::vector::TransferWriteOp::create(
-        b, filled_vector, new_for.getInits()[result_index], *vector_index,
+        b, filled_vector, write_dest, *vector_index,
         llvm::ArrayRef<bool>{true});
-    new_for->getResult(result_index).replaceAllUsesWith(written.getResult());
+    if (is_chained) {
+      loop_result.replaceAllUsesExcept(written.getResult(), written);
+    } else {
+      loop_result.replaceAllUsesWith(written.getResult());
+    }
 
     return mlir::success();
   }

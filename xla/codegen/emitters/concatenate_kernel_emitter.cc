@@ -212,14 +212,20 @@ absl::Status ConcatenateFusionKernelEmitter::EmitEntryFunction(
         if (has_inner_preserved) {
           if (bcast_dim < 0 || bcast_dim == d) {
             bcast_dim = d;
-            total_bcast_bytes += ShapeUtil::ByteSizeOf(instr->operand(0)->shape());
+            // Unwrap unary convert/bitcast to measure actual memory footprint.
+            const HloInstruction* src = instr->operand(0);
+            while (src->opcode() == HloOpcode::kConvert ||
+                   src->opcode() == HloOpcode::kBitcast) {
+              src = src->operand(0);
+            }
+            total_bcast_bytes += ShapeUtil::ByteSizeOf(src->shape());
           }
           break;
         }
       }
     }
-    // Swizzle when broadcasted working set reaches ~4 MB L2 cache capacity.
-    constexpr int64_t kL2BcastThresholdBytes = 4LL * 1024 * 1024;
+    // Swizzle when broadcasted working set exceeds ~2.5 MB L2 pressure.
+    constexpr int64_t kL2BcastThresholdBytes = 5LL * 512 * 1024;
     if (bcast_dim >= 0 && total_bcast_bytes >= kL2BcastThresholdBytes &&
         elems_per_block > 0) {
       int64_t outer_elems = 1;
@@ -234,8 +240,8 @@ absl::Status ConcatenateFusionKernelEmitter::EmitEntryFunction(
       if (inner_elems % elems_per_block == 0) {
         int64_t blocks_per_h = inner_elems / elems_per_block;
         int64_t total_blocks = outer_elems * h_dim * blocks_per_h;
-        // Group consecutive blocks per head so x/out keep HBM locality while bcast stays in L2.
-        constexpr int64_t kGroupBlocks = 128;
+        // Group consecutive blocks per head for HBM/L2 locality, preferring 128-block groups when there are at least 256 blocks/head.
+        const int64_t kGroupBlocks = blocks_per_h >= 256 ? 128 : 64;
         if (blocks_per_h >= 2 * kGroupBlocks &&
             static_cast<int64_t>(work_dimensions_.num_work_groups.x) ==
                 total_blocks) {
@@ -315,6 +321,19 @@ absl::Status ConcatenateFusionKernelEmitter::EmitEntryFunction(
 
   const auto* concat = &fusion_spec_.fusion_hero(0).instruction();
 
+  // Merge equal-shape concat operand loops for reused input parameters so MLIR CSE eliminates duplicate loads.
+  bool merge_operand_loops = false;
+  if (backend_kind_ == BackendKind::kGpu && concat->operand_count() >= 2 &&
+      concat->operand_count() <= 4 &&
+      absl::c_all_of(concat->operands(), [&](const HloInstruction* op) {
+        return op->shape() == largest_shape_;
+      })) {
+    const HloComputation* comp = fusion.fused_instructions_computation();
+    merge_operand_loops = absl::c_any_of(
+        comp->parameter_instructions(),
+        [](const HloInstruction* param) { return param->user_count() >= 2; });
+  }
+
   const auto forall_body_builder = [&](mlir::OpBuilder& builder,
                                        mlir::Location loc,
                                        mlir::ValueRange
@@ -329,52 +348,136 @@ absl::Status ConcatenateFusionKernelEmitter::EmitEntryFunction(
     work_dims.insert(work_dims.end(), workgroup_ids.begin(),
                      workgroup_ids.end());
 
-    for (auto [operand_index, operand] : llvm::enumerate(concat->operands())) {
-      IndexingMap input_to_output_map =
-          ComputeInputToOutputIndexing(concat, /*input_id=*/operand_index,
-                                       &mlir_context_)
-              .indexing_maps.front()
-              .begin()
-              ->map();
-      auto thread_id_to_output_map = ComposeIndexingMaps(
-          ComposeIndexingMaps(work_item_id_to_input_map, input_to_output_map),
-          epilogue_indexing);
-      thread_id_to_output_map.Simplify();
-
-      auto loop_nest_body_builder = [&, operand_index = operand_index](
-                                        mlir::ImplicitLocOpBuilder& nested_b,
-                                        mlir::ValueRange symbol_values,
-                                        mlir::ValueRange output_indices,
-                                        mlir::ValueRange output_tensors)
-          -> llvm::SmallVector<mlir::Value> {
-        auto input_indices = emitters::ApplyIndexing(
-            work_item_id_to_input_map, work_dims, symbol_values, nested_b);
-
-        auto result_scalar = emitters::ProvideParameter(
-            root_computation, concat, operand_index, input_indices,
-            call_targets, entry_function, nested_b);
-        absl::flat_hash_map<const HloInstruction*,
-                            llvm::SmallVector<mlir::Value>>
-            hero_value{{concat, result_scalar}};
-        auto result_scalars = EmitEpilogue(
-            /*epilogue_index=*/0, computations, entry_function, hero_value,
-            output_indices,
-            nested_b)[&fusion_spec_.fusion_root(0).instruction()];
-
-        llvm::SmallVector<mlir::Value> result_tensors;
-        result_tensors.reserve(output_tensor_args.size());
-        for (auto [tensor, value] : llvm::zip(output_tensors, result_scalars)) {
-          result_tensors.push_back(
-              nested_b
-                  .create<mlir::tensor::InsertOp>(value, tensor, output_indices)
-                  .getResult());
+    if (merge_operand_loops) {
+      std::vector<IndexingMap> per_operand_output_maps;
+      per_operand_output_maps.reserve(concat->operand_count());
+      bool apply_to_input_indices = true;
+      for (int64_t operand_index = 0; operand_index < concat->operand_count();
+           ++operand_index) {
+        IndexingMap input_to_output_map =
+            ComputeInputToOutputIndexing(concat, /*input_id=*/operand_index,
+                                         &mlir_context_)
+                .indexing_maps.front()
+                .begin()
+                ->map();
+        auto map = ComposeIndexingMaps(input_to_output_map, epilogue_indexing);
+        map.Simplify();
+        if (map.GetSymbolCount() != 0) {
+          apply_to_input_indices = false;
+          break;
         }
-
-        return result_tensors;
+        per_operand_output_maps.push_back(std::move(map));
+      }
+      if (!apply_to_input_indices) {
+        per_operand_output_maps.clear();
+        for (int64_t operand_index = 0; operand_index < concat->operand_count();
+             ++operand_index) {
+          IndexingMap input_to_output_map =
+              ComputeInputToOutputIndexing(concat, /*input_id=*/operand_index,
+                                           &mlir_context_)
+                  .indexing_maps.front()
+                  .begin()
+                  ->map();
+          auto out_map = ComposeIndexingMaps(
+              ComposeIndexingMaps(work_item_id_to_input_map,
+                                  input_to_output_map),
+              epilogue_indexing);
+          out_map.Simplify();
+          per_operand_output_maps.push_back(std::move(out_map));
+        }
+      }
+      auto merged_body_builder = [&](mlir::ImplicitLocOpBuilder& nested_b,
+                                     mlir::ValueRange symbol_values,
+                                     mlir::ValueRange input_indices,
+                                     mlir::ValueRange output_tensors)
+          -> llvm::SmallVector<mlir::Value> {
+        llvm::SmallVector<mlir::Value> cur_tensors(output_tensors.begin(),
+                                                   output_tensors.end());
+        for (int64_t operand_index = 0; operand_index < concat->operand_count();
+             ++operand_index) {
+          auto output_indices =
+              apply_to_input_indices
+                  ? emitters::ApplyIndexing(
+                        per_operand_output_maps[operand_index], input_indices,
+                        {}, nested_b)
+                  : emitters::ApplyIndexing(
+                        per_operand_output_maps[operand_index], work_dims,
+                        symbol_values, nested_b);
+          auto result_scalar = emitters::ProvideParameter(
+              root_computation, concat, operand_index, input_indices,
+              call_targets, entry_function, nested_b);
+          absl::flat_hash_map<const HloInstruction*,
+                              llvm::SmallVector<mlir::Value>>
+              hero_value{{concat, result_scalar}};
+          auto result_scalars = EmitEpilogue(
+              /*epilogue_index=*/0, computations, entry_function, hero_value,
+              output_indices,
+              nested_b)[&fusion_spec_.fusion_root(0).instruction()];
+          llvm::SmallVector<mlir::Value> next_tensors;
+          next_tensors.reserve(cur_tensors.size());
+          for (auto [tensor, value] : llvm::zip(cur_tensors, result_scalars)) {
+            next_tensors.push_back(
+                nested_b
+                    .create<mlir::tensor::InsertOp>(value, tensor,
+                                                    output_indices)
+                    .getResult());
+          }
+          cur_tensors = std::move(next_tensors);
+        }
+        return cur_tensors;
       };
       result_tensors = emitters::EmitXlaLoopOp(
-          nested_b, work_dims, result_tensors, thread_id_to_output_map,
-          loop_nest_body_builder);
+          nested_b, work_dims, result_tensors, work_item_id_to_input_map,
+          merged_body_builder);
+    } else {
+      for (auto [operand_index, operand] : llvm::enumerate(concat->operands())) {
+        IndexingMap input_to_output_map =
+            ComputeInputToOutputIndexing(concat, /*input_id=*/operand_index,
+                                         &mlir_context_)
+                .indexing_maps.front()
+                .begin()
+                ->map();
+        auto thread_id_to_output_map = ComposeIndexingMaps(
+            ComposeIndexingMaps(work_item_id_to_input_map, input_to_output_map),
+            epilogue_indexing);
+        thread_id_to_output_map.Simplify();
+
+        auto loop_nest_body_builder = [&, operand_index = operand_index](
+                                          mlir::ImplicitLocOpBuilder& nested_b,
+                                          mlir::ValueRange symbol_values,
+                                          mlir::ValueRange output_indices,
+                                          mlir::ValueRange output_tensors)
+            -> llvm::SmallVector<mlir::Value> {
+          auto input_indices = emitters::ApplyIndexing(
+              work_item_id_to_input_map, work_dims, symbol_values, nested_b);
+
+          auto result_scalar = emitters::ProvideParameter(
+              root_computation, concat, operand_index, input_indices,
+              call_targets, entry_function, nested_b);
+          absl::flat_hash_map<const HloInstruction*,
+                              llvm::SmallVector<mlir::Value>>
+              hero_value{{concat, result_scalar}};
+          auto result_scalars = EmitEpilogue(
+              /*epilogue_index=*/0, computations, entry_function, hero_value,
+              output_indices,
+              nested_b)[&fusion_spec_.fusion_root(0).instruction()];
+
+          llvm::SmallVector<mlir::Value> result_tensors;
+          result_tensors.reserve(output_tensor_args.size());
+          for (auto [tensor, value] : llvm::zip(output_tensors, result_scalars)) {
+            result_tensors.push_back(
+                nested_b
+                    .create<mlir::tensor::InsertOp>(value, tensor,
+                                                    output_indices)
+                    .getResult());
+          }
+
+          return result_tensors;
+        };
+        result_tensors = emitters::EmitXlaLoopOp(
+            nested_b, work_dims, result_tensors, thread_id_to_output_map,
+            loop_nest_body_builder);
+      }
     }
 
     auto terminator = nested_b.create<mlir::scf::InParallelOp>();

@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -47,6 +51,8 @@ namespace {
 constexpr int64_t kMaxFuncSize = 4000;
 // Size cap for the CPU-only multi-caller inline branch below.
 constexpr int64_t kMaxMultiCallerInlineOpsCpu = 100;
+// Cap inline size for small GPU leaf callees containing tensor loads inside loops.
+constexpr int64_t kMaxLoopLoadInlineOpsGpu = 64;
 
 int64_t GetNumOps(mlir::Block& block) { return block.getOperations().size(); }
 
@@ -116,10 +122,24 @@ struct XlaInlinerInterface : public mlir::DialectInlinerInterface {
         }
       }
     }
+    // Inline small GPU leaf callees with tensor.extract inside xla.loop so load vectorization and CSE can optimize them.
+    bool is_small_gpu_loop_load_callee = false;
+    if (GetModuleBackendKind(call) == xla::BackendKind::kGpu &&
+        call->getParentOfType<LoopOp>() != nullptr && callee_calls.empty() &&
+        GetNumOps(callable_region->front()) <= kMaxLoopLoadInlineOpsGpu) {
+      is_small_gpu_loop_load_callee =
+          callable_region
+              ->walk([](mlir::Operation* op) {
+                return op->getName().getStringRef() == "tensor.extract"
+                           ? mlir::WalkResult::interrupt()
+                           : mlir::WalkResult::advance();
+              })
+              .wasInterrupted();
+    }
     // Calls to the same callee with distinct arguments: inlining would
     // duplicate the body with no CSE to collapse it (identical-argument
     // duplicates are merged by CSE before the inliner sees them).
-    if (num_calls_in_caller > 1) {
+    if (num_calls_in_caller > 1 && !is_small_gpu_loop_load_callee) {
       return false;
     }
     // Don't inline functions, if after inlining the size of the function
@@ -129,7 +149,8 @@ struct XlaInlinerInterface : public mlir::DialectInlinerInterface {
     if (num_ops > kMaxFuncSize) {
       return false;
     }
-    if (!wouldBeCloned || contains_call_to_same_function) {
+    if (!wouldBeCloned || contains_call_to_same_function ||
+        is_small_gpu_loop_load_callee) {
       return true;
     }
     // Multi-caller callee with no callee overlap. On CPU, inline small

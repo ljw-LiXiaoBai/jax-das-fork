@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 // Copyright 2026 The OpenXLA Authors. All Rights Reserved.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -699,3 +703,33 @@ module {
 // CHECK: xla.pure_call @big
 // CHECK: @entry_b
 // CHECK: xla.pure_call @big
+
+// -----
+
+#map = #xla.indexing_map<"(d0)[s0] -> (d0 * 4 + s0), domain: d0 in [0, 3], s0 in [0, 3]">
+
+module {
+  func.func private @load_epilogue(%t: tensor<16xf32>, %idx: index, %v: f32) -> f32 {
+    %x = tensor.extract %t[%idx] : tensor<16xf32>
+    %sum = arith.addf %x, %v : f32
+    return %sum : f32
+  }
+  func.func @gpu_loop_caller(%t: tensor<16xf32>, %out: tensor<16xf32>, %d0: index) -> tensor<16xf32>
+      attributes { xla.backend_kind = #xla.backend_kind<gpu> } {
+    %res = xla.loop (%d0)[%i] -> (%ra) in #map iter_args(%iter = %out) -> (tensor<16xf32>) {
+      %v0 = tensor.extract %t[%ra] : tensor<16xf32>
+      %e0 = xla.pure_call @load_epilogue(%t, %ra, %v0) : (tensor<16xf32>, index, f32) -> f32
+      %e1 = xla.pure_call @load_epilogue(%t, %ra, %e0) : (tensor<16xf32>, index, f32) -> f32
+      %ins = tensor.insert %e1 into %iter[%ra] : tensor<16xf32>
+      xla.yield %ins : tensor<16xf32>
+    }
+    return %res : tensor<16xf32>
+  }
+}
+
+// CHECK-LABEL: module {
+// CHECK-NOT: @load_epilogue
+// CHECK: @gpu_loop_caller
+// CHECK-NOT: xla.pure_call
+// CHECK: arith.addf
+// CHECK: arith.addf
