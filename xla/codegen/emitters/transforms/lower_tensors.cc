@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -874,11 +878,12 @@ class RewriteAtomicRMW : public OpRewritePattern<AtomicRMWOp> {
     auto modifier_parameters = GetAtomicModifierParameters(op);
     if (modifier_parameters.has_value()) {
       if (mlir::isa<mlir::VectorType>(modifier_parameters->first.getType()) &&
-          (!device_spec_.IsNvidiaGpu() ||
-           !device_spec_.gpu().cuda_compute_capability().IsAtLeastHopper())) {
+          (device_spec_.IsCpu() ||
+           (modifier_parameters->second != ml::AtomicBinOp::xchg &&
+            (!device_spec_.IsNvidiaGpu() ||
+             !device_spec_.gpu().cuda_compute_capability().IsAtLeastHopper())))) {
         return rewriter.notifyMatchFailure(
-            op,
-            "atomic vectorization currently only supported on Hopper or later");
+            op, "atomic vectorization not supported on this target");
       }
     }
 
@@ -922,6 +927,46 @@ class RewriteAtomicRMW : public OpRewritePattern<AtomicRMWOp> {
 
     switch (atomic_bin_op) {
       case ml::AtomicBinOp::xchg: {
+        if (auto vec_type = mlir::dyn_cast<mlir::VectorType>(element_type)) {
+          int64_t total_bits =
+              vec_type.getNumElements() * vec_type.getElementTypeBitWidth();
+          if (total_bits == 32 || total_bits == 64) {
+            Type int_type = rewriter.getIntegerType(total_bits);
+            Value packed =
+                ml::BitcastOp::create(rewriter, loc, int_type, modifier_arg);
+            ml::StoreOp::create(
+                rewriter, loc, packed, addr, /*alignment=*/total_bits / 8,
+                /*volatile*/ false, /*isNonTemporal=*/false,
+                /*isInvariantGroup=*/false, ml::AtomicOrdering::unordered);
+            return success();
+          }
+          if (total_bits == 128) {
+            Type i64_type = rewriter.getIntegerType(64);
+            auto v2i64_type = mlir::VectorType::get({2}, i64_type);
+            Value packed =
+                ml::BitcastOp::create(rewriter, loc, v2i64_type, modifier_arg);
+            for (int64_t i = 0; i < 2; ++i) {
+              Value lane = ml::ExtractElementOp::create(
+                  rewriter, loc, packed,
+                  ml::ConstantOp::create(rewriter, loc, rewriter.getI32Type(),
+                                         rewriter.getI32IntegerAttr(i)));
+              Value lane_addr =
+                  i == 0
+                      ? addr
+                      : ml::GEPOp::create(
+                            rewriter, loc, addr.getType(), i64_type, addr,
+                            llvm::ArrayRef<ml::GEPArg>{static_cast<int32_t>(i)},
+                            ml::GEPNoWrapFlags::inbounds)
+                            .getResult();
+              ml::StoreOp::create(
+                  rewriter, loc, lane, lane_addr, /*alignment=*/8,
+                  /*volatile*/ false, /*isNonTemporal=*/false,
+                  /*isInvariantGroup=*/false, ml::AtomicOrdering::unordered);
+            }
+            return success();
+          }
+          return failure();
+        }
         ml::StoreOp::create(
             rewriter, loc, modifier_arg, addr,
             /*alignment=*/element_type.getIntOrFloatBitWidth() / 8,

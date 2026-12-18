@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -106,9 +110,32 @@ std::optional<std::pair<Value, ml::AtomicBinOp>> GetAtomicModifierParameters(
 
   // If the body contains only the terminator, then it is an atomic store.
   if (operations.size() == 1) {
+    Value yielded = terminator->getOperand(0);
+    if (yielded == block_arg) {
+      return std::nullopt;
+    }
     // TODO(b/336367145): Support complex<f32> atomic store.
-    if (element_type.isF32() || IsAtomicIntegral(element_type)) {
-      return std::make_pair(terminator->getOperand(0), ml::AtomicBinOp::xchg);
+    auto is_supported_xchg_scalar = [](Type t) {
+      if (t.isF16() || t.isBF16() || t.isF32() || t.isF64()) {
+        return true;
+      }
+      if (t.isInteger()) {
+        unsigned bw = t.getIntOrFloatBitWidth();
+        return bw == 8 || bw == 16 || bw == 32 || bw == 64;
+      }
+      return false;
+    };
+    if (auto vec_type = mlir::dyn_cast<mlir::VectorType>(yielded.getType())) {
+      int64_t total_bits =
+          vec_type.getNumElements() * vec_type.getElementTypeBitWidth();
+      if (is_supported_xchg_scalar(vec_type.getElementType()) &&
+          (total_bits == 32 || total_bits == 64 || total_bits == 128)) {
+        return std::make_pair(yielded, ml::AtomicBinOp::xchg);
+      }
+      return std::nullopt;
+    }
+    if (is_supported_xchg_scalar(element_type)) {
+      return std::make_pair(yielded, ml::AtomicBinOp::xchg);
     }
     return std::nullopt;
   }

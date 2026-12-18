@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -362,12 +366,6 @@ class VectorizeAtomicRMW : public mlir::OpRewritePattern<AtomicRMWOp> {
 
   mlir::LogicalResult matchAndRewrite(
       AtomicRMWOp op, mlir::PatternRewriter& rewriter) const override {
-    if (!device_spec_.IsNvidiaGpu() ||
-        !device_spec_.gpu().cuda_compute_capability().IsAtLeastHopper()) {
-      return rewriter.notifyMatchFailure(
-          op,
-          "atomic vectorization currently only supported on Hopper or later");
-    }
     auto loop = mlir::dyn_cast_or_null<scf::ForOp>(op->getParentOp());
     if (!loop) {
       return rewriter.notifyMatchFailure(op, "no loop found");
@@ -377,20 +375,47 @@ class VectorizeAtomicRMW : public mlir::OpRewritePattern<AtomicRMWOp> {
       return rewriter.notifyMatchFailure(op, "write may be read back by loop");
     }
 
-    auto vector_type = GetVectorTypeForAtomicRMW(op.getType(), loop);
+    auto atomic_modifier_parameters = emitters::GetAtomicModifierParameters(op);
+    if (!atomic_modifier_parameters.has_value()) {
+      return rewriter.notifyMatchFailure(op,
+                                         "atomic modifier is not vectorizable");
+    }
+    const bool is_xchg =
+        atomic_modifier_parameters->second == ml::AtomicBinOp::xchg;
+    if (is_xchg) {
+      if (device_spec_.IsCpu()) {
+        return rewriter.notifyMatchFailure(
+            op, "vectorized atomic store not supported on CPU");
+      }
+    } else if (!device_spec_.IsNvidiaGpu() ||
+               !device_spec_.gpu()
+                    .cuda_compute_capability()
+                    .IsAtLeastHopper() ||
+               atomic_modifier_parameters->second != ml::AtomicBinOp::fadd) {
+      return rewriter.notifyMatchFailure(
+          op,
+          "atomic vectorization currently only supported for xchg or Hopper+ "
+          "fadd");
+    }
+
+    mlir::VectorType vector_type =
+        is_xchg ? GetVectorType(op.getType(), loop)
+                : GetVectorTypeForAtomicRMW(op.getType(), loop);
     if (!vector_type) {
       return rewriter.notifyMatchFailure(op, "loop is not vectorizable");
+    }
+    if (is_xchg) {
+      int64_t total_bits =
+          vector_type.getNumElements() * vector_type.getElementTypeBitWidth();
+      if (vector_type.getElementTypeBitWidth() < 8 ||
+          (total_bits != 32 && total_bits != 64 && total_bits != 128)) {
+        return rewriter.notifyMatchFailure(
+            op, "unsupported vector bitwidth for atomic store");
+      }
     }
 
     mlir::ImplicitLocOpBuilder b(op.getLoc(), rewriter);
     b.setInsertionPoint(loop);
-    auto atomic_modifier_parameters = emitters::GetAtomicModifierParameters(op);
-    if (!atomic_modifier_parameters.has_value() ||
-        atomic_modifier_parameters->second != ml::AtomicBinOp::fadd) {
-      return rewriter.notifyMatchFailure(op,
-                                         "atomic modifier is not vectorizable. "
-                                         "Currently only supporting fadd.");
-    }
 
     auto vector_index =
         GetVectorBaseIndices(op.getIndices().front(), loop, vector_type, b);
@@ -425,10 +450,15 @@ class VectorizeAtomicRMW : public mlir::OpRewritePattern<AtomicRMWOp> {
         b, new_for.getInits()[result_index], *vector_index, vector_type);
     mlir::ImplicitLocOpBuilder body_builder(new_atomic_rmw.getLoc(),
                                             new_atomic_rmw.getBodyBuilder());
-    auto addf_op =
-        arith::AddFOp::create(body_builder, body_builder.getLoc(), vector_type,
-                              new_atomic_rmw.getCurrentValue(), filled_vector);
-    xla::YieldOp::create(body_builder, addf_op.getResult());
+    if (is_xchg) {
+      xla::YieldOp::create(body_builder, filled_vector);
+    } else {
+      auto addf_op =
+          arith::AddFOp::create(body_builder, body_builder.getLoc(),
+                                vector_type, new_atomic_rmw.getCurrentValue(),
+                                filled_vector);
+      xla::YieldOp::create(body_builder, addf_op.getResult());
+    }
     new_for->getResult(result_index)
         .replaceAllUsesWith(new_atomic_rmw.getResult());
 

@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2018 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -399,7 +403,8 @@ ConvolutionMatch MatchBackwardFilter(HloInstruction* conv) {
 
 // Try to match a backward input pattern that contains "conv".
 // Precondition: "conv" is a kConvolution.
-ConvolutionMatch MatchBackwardInput(HloInstruction* conv) {
+ConvolutionMatch MatchBackwardInput(HloInstruction* conv,
+                                    bool reverse_dynamic_filter = false) {
   VLOG(2) << "Trying to match convolution backward input.";
 
   // TODO(timshen) Theoretically cuDNN supports grouped convolutions also
@@ -465,7 +470,12 @@ ConvolutionMatch MatchBackwardInput(HloInstruction* conv) {
   bool is_1x1_filter =
       absl::c_all_of(conv->window().dimensions(),
                      [](const WindowDimension& d) { return d.size() == 1; });
+  const bool can_reverse_dynamic_filter =
+      reverse_dynamic_filter && !reverse_filter->IsConstant() &&
+      conv->batch_group_count() == 1 &&
+      window_util::HasBaseDilation(conv->window());
   if (!is_reversed_filter && !is_reversed_conv1d_filter &&
+      !can_reverse_dynamic_filter &&
       !(window_util::HasBaseDilation(conv->window()) &&
         (reverse_filter->IsConstant() || is_1x1_filter))) {
     VLOG(1) << "Can't match to backwards convolution. Either filter is not "
@@ -634,8 +644,12 @@ ConvolutionMatch MatchBackwardInput(HloInstruction* conv) {
 
   // Calculate the 'rhs' that goes into the backward input convolution.
   HloInstruction* rhs = reverse_filter;
-  // One reverse is subsumed by the cuDNN call.
-  if (HloPredicateIsOp<HloOpcode::kReverse>(rhs)) {
+  // Backward-data reverses the filter's spatial dimensions.
+  if (can_reverse_dynamic_filter && !is_reversed_filter &&
+      !is_reversed_conv1d_filter && !is_1x1_filter) {
+    rhs = conv->parent()->AddInstruction(HloInstruction::CreateReverse(
+        rhs->shape(), rhs, dnums.kernel_spatial_dimensions()));
+  } else if (HloPredicateIsOp<HloOpcode::kReverse>(rhs)) {
     rhs = rhs->mutable_operand(0);
   } else if (is_reversed_conv1d_filter) {
     auto src = rhs->mutable_operand(0)->mutable_operand(0);
@@ -819,7 +833,11 @@ static absl::StatusOr<HloInstruction*> CreateCustomCallHelper(
     HloInstruction* conv, const se::GpuComputeCapability& cc,
     const se::dnn::VersionInfo& dnn_version) {
   ABSL_RETURN_IF_ERROR(CheckTypes(conv, cc, dnn_version));
-  if (ConvolutionMatch m = MatchBackwardInput(conv)) {
+  const auto* rocm_cc = cc.rocm_compute_capability();
+  // On gfx938, prefer backward-data for transposed convolutions that would otherwise use a forward solver on an explicitly dilated input.
+  if (ConvolutionMatch m = MatchBackwardInput(
+          conv, /*reverse_dynamic_filter=*/
+                    rocm_cc != nullptr && rocm_cc->gfx_version() == "gfx938")) {
     auto& [window, dnums, rhs] = *m;
     return CreateGpuConv(kCudnnConvBackwardInputCallTarget, conv->shape(),
                          conv->mutable_operand(0), rhs, window, dnums,

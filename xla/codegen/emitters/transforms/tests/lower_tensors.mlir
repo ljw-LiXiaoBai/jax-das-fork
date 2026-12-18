@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 // Copyright 2026 The OpenXLA Authors. All Rights Reserved.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -398,18 +402,11 @@ func.func @atomic_rmw_overwrite(%in: tensor<8xf16>, %i: index)
   }
   return %ret : tensor<8xf16>
 }
-// CHECK-LABEL: @atomic_rmw_overwrite
-// CHECK: %[[ADDR:.*]] = llvm.getelementptr
-// CHECK-NEXT: %[[ADDR_INT:.*]] = llvm.ptrtoint %[[ADDR]]
-// CHECK-NEXT: %[[OFFSET:.*]] = llvm.and %[[ADDR_INT]], %{{.*}}
-// CHECK-NEXT: %[[INDEX:.*]] = llvm.mul %[[OFFSET]], %{{.*}}
-// CHECK-NEXT: %[[BASE:.*]] = llvm.getelementptr inbounds %[[ADDR]][%[[INDEX]]]
-// CHECK: %[[INIT:.*]] = llvm.load %[[BASE]]
-// CHECK-NEXT: scf.while (%[[VAR:.*]] = %[[INIT]])
-// CHECK-DAG: %[[RES_SHIFT:.*]] = llvm.shl %{{.*}}, %{{.*}}
-// CHECK-DAG: %[[NEW_MASKED:.*]] = llvm.and %[[VAR]], %{{.*}}
-// CHECK-NEXT: %[[NEW:.*]] = llvm.or %[[NEW_MASKED]], %[[RES_SHIFT]]
-// CHECK-NEXT: llvm.cmpxchg %[[BASE]], %[[VAR]], %[[NEW]]
+// CHECK-PASCAL-LABEL: @atomic_rmw_overwrite
+// CHECK-PASCAL-NOT: llvm.cmpxchg
+// CHECK-PASCAL: %[[C1:.*]] = arith.constant 1.000000e+00 : f16
+// CHECK-PASCAL: %[[ADDR:.*]] = llvm.getelementptr
+// CHECK-PASCAL: llvm.store %[[C1]], %[[ADDR]] atomic unordered {alignment = 2 : i64}
 
 // -----
 
@@ -546,6 +543,37 @@ func.func @direct_atomic_rmw_overwrite(%in: tensor<8xi32>,
 // CHECK-PASCAL: %[[C2:.*]] = arith.constant 2
 // CHECK-PASCAL: %[[ADDR:.*]] = llvm.getelementptr
 // CHECK-PASCAL: llvm.store %[[C2]], %[[ADDR]] atomic unordered {alignment = 4 : i64}
+
+// -----
+
+func.func @direct_atomic_rmw_overwrite_bf16(%in: tensor<8xbf16>,
+  %i: index, %val: bf16) -> (tensor<8xbf16>) {
+  %ret = xla.atomic_rmw %in[%i] : tensor<8xbf16> {
+    ^bb0(%current : bf16):
+      xla.yield %val : bf16
+  }
+  return %ret : tensor<8xbf16>
+}
+// CHECK-PASCAL-LABEL: @direct_atomic_rmw_overwrite_bf16
+// CHECK-PASCAL-NOT: llvm.cmpxchg
+// CHECK-PASCAL: %[[ADDR:.*]] = llvm.getelementptr
+// CHECK-PASCAL: llvm.store %{{.*}}, %[[ADDR]] atomic unordered {alignment = 2 : i64}
+
+// -----
+
+func.func @direct_atomic_rmw_overwrite_v8bf16(%in: tensor<8xbf16>,
+  %i: index, %val: vector<8xbf16>) -> (tensor<8xbf16>) {
+  %ret = xla.atomic_rmw %in[%i] : tensor<8xbf16> {
+    ^bb0(%current : vector<8xbf16>):
+      xla.yield %val : vector<8xbf16>
+  }
+  return %ret : tensor<8xbf16>
+}
+// CHECK-PASCAL-LABEL: @direct_atomic_rmw_overwrite_v8bf16
+// CHECK-PASCAL-NOT: llvm.cmpxchg
+// CHECK-PASCAL: %[[PACKED:.*]] = llvm.bitcast %{{.*}} : vector<8xbf16> to vector<2xi64>
+// CHECK-PASCAL: llvm.store %{{.*}}, %{{.*}} atomic unordered {alignment = 8 : i64} : i64, !llvm.ptr
+// CHECK-PASCAL: llvm.store %{{.*}}, %{{.*}} atomic unordered {alignment = 8 : i64} : i64, !llvm.ptr
 
 // -----
 

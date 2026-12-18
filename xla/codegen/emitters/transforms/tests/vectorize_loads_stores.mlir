@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 // Copyright 2026 The OpenXLA Authors. All Rights Reserved.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -774,3 +778,28 @@ func.func @no_vectorize_trunc_through_intermediate_op(%arg0: tensor<1024xi8>)
 // CHECK-ONEAPI-LABEL: @no_vectorize_trunc_through_intermediate_op
 // CHECK-ONEAPI-NOT:   vector.transfer_read
 // CHECK-ONEAPI:       tensor.extract
+
+// -----
+
+func.func @vectorize_atomic_rmw_xchg_bf16(%in: tensor<64xbf16>,
+    %out: tensor<64xbf16>) -> tensor<64xbf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c8 = arith.constant 8 : index
+  %loop = scf.for %j = %c0 to %c8 step %c1 iter_args(%iter = %out)
+      -> tensor<64xbf16> {
+    %val = tensor.extract %in[%j] : tensor<64xbf16>
+    %atomic = xla.atomic_rmw %iter[%j] : tensor<64xbf16> {
+      ^bb0(%current: bf16):
+        xla.yield %val : bf16
+    }
+    scf.yield %atomic : tensor<64xbf16>
+  }
+  return %loop : tensor<64xbf16>
+}
+// CHECK-HOPPER-LABEL: @vectorize_atomic_rmw_xchg_bf16
+// CHECK-HOPPER-NOT:   scf.for
+// CHECK-HOPPER:       %[[READ:.*]] = vector.transfer_read
+// CHECK-HOPPER:       xla.atomic_rmw
+// CHECK-HOPPER-NEXT:    ^bb0(%{{.*}}: vector<8xbf16>):
+// CHECK-HOPPER-NEXT:      xla.yield %[[READ]] : vector<8xbf16>
