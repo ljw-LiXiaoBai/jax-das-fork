@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -414,6 +418,58 @@ ENTRY entry_computation {
   EXPECT_TRUE(cache.ContainsConsumers(*producer));
   cache.Invalidate(*producer);
   EXPECT_FALSE(cache.ContainsConsumers(*producer));
+}
+
+TEST_F(GpuPerformanceModelBaseTest,
+       SharedOperandBytesAccessed_GatherBoundsCheckAndScalarConstant) {
+  absl::string_view hlo_string = R"(
+HloModule m
+
+bounds_check {
+  idx = s32[32] parameter(0)
+  c0 = s32[] parameter(1)
+  b0 = s32[32] broadcast(c0), dimensions={}
+  ge = pred[32] compare(idx, b0), direction=GE
+  ROOT bc = pred[32,1] bitcast(ge)
+}
+
+gather_select {
+  w = bf16[64,128] parameter(0)
+  mask = pred[32,1] parameter(1)
+  idx = s32[32] parameter(2)
+  m1 = pred[32] bitcast(mask)
+  bm = pred[32,1,128] broadcast(m1), dimensions={0}
+  i2 = s32[32,1] bitcast(idx)
+  g = bf16[32,1,128] gather(w, i2), offset_dims={1,2}, collapsed_slice_dims={}, start_index_map={0}, index_vector_dim=1, slice_sizes={1,128}
+  nan_c = bf16[] constant(nan)
+  bn = bf16[32,1,128] broadcast(nan_c), dimensions={}
+  ROOT sel = bf16[32,1,128] select(bm, g, bn)
+}
+
+ENTRY main {
+  w = bf16[64,128] parameter(0)
+  idx = s32[32] parameter(1)
+  c0 = s32[] constant(0)
+  p = pred[32,1] fusion(idx, c0), kind=kLoop, calls=bounds_check
+  ROOT c = bf16[32,1,128] fusion(w, p, idx), kind=kLoop, calls=gather_select
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  HloComputation* entry = module->entry_computation();
+  ASSERT_IS_OK(entry->Accept(analysis_.get()));
+  HloInstruction* consumer = entry->root_instruction();
+  HloInstruction* producer = consumer->mutable_operand(1);
+  HloInstruction* idx = consumer->mutable_operand(2);
+  HloInstruction* c0 = producer->mutable_operand(1);
+
+  EXPECT_EQ(
+      GpuPerformanceModelBase::GetOperandBytesAccessed(analysis_.get(),
+                                                       producer, c0),
+      0);
+  EXPECT_EQ(GpuPerformanceModelBase::GetSharedOperandBytesAccessed(
+                analysis_.get(), producer, consumer, idx),
+            /*32*4=*/128);
 }
 
 }  // namespace

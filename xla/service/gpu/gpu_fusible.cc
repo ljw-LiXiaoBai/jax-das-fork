@@ -64,6 +64,54 @@ namespace xla {
 namespace gpu {
 namespace {
 
+// Return true when a gather's minor slice is not divisible by unroll_factor, preventing vectorized row-boundary loads.
+bool ContainsGatherWithUnalignedMinorSlice(const HloFusionAdaptor& fusion,
+                                           int64_t unroll_factor) {
+  return HloAnyOf(fusion, [unroll_factor](HloInstructionAdaptor node) {
+    if (node.opcode() != HloOpcode::kGather) {
+      return false;
+    }
+    const HloInstruction& gather = node.instruction();
+    const Shape& out_shape = gather.shape();
+    if (!out_shape.IsArray() || out_shape.dimensions().empty()) {
+      return false;
+    }
+    const auto& dnums = gather.gather_dimension_numbers();
+    const auto& slice_sizes = gather.gather_slice_sizes();
+    const Shape& op_shape = gather.operand(0)->shape();
+    int64_t contiguous = 1;
+    for (int64_t out_dim : out_shape.layout().minor_to_major()) {
+      if (out_shape.dimensions(out_dim) == 1) {
+        continue;
+      }
+      auto it = absl::c_find(dnums.offset_dims(), out_dim);
+      if (it == dnums.offset_dims().end()) {
+        break;
+      }
+      int64_t offset_pos = std::distance(dnums.offset_dims().begin(), it);
+      int64_t op_dim = -1;
+      int64_t seen = 0;
+      for (int64_t d = 0; d < static_cast<int64_t>(slice_sizes.size()); ++d) {
+        if (!absl::c_linear_search(dnums.collapsed_slice_dims(), d)) {
+          if (seen == offset_pos) {
+            op_dim = d;
+            break;
+          }
+          ++seen;
+        }
+      }
+      if (op_dim < 0) {
+        break;
+      }
+      contiguous *= slice_sizes[op_dim];
+      if (slice_sizes[op_dim] != op_shape.dimensions(op_dim)) {
+        break;
+      }
+    }
+    return contiguous % unroll_factor != 0;
+  });
+}
+
 bool ContainsPad(const HloFusionAdaptor& fusion) {
   return HloAnyOf(fusion, [](const HloInstructionAdaptor& instr) {
     return HloPredicateIsOp<HloOpcode::kPad>(&instr.instruction());
@@ -207,8 +255,10 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
       unroll_factor = std::min(unroll_factor, int64_t{8});
     }
     while (unroll_factor > kDefaultUnrollFactor &&
-           ContainsTransposeWithSmallMostMinorDim(analysis->fusion(),
-                                                  unroll_factor)) {
+           (ContainsTransposeWithSmallMostMinorDim(analysis->fusion(),
+                                                   unroll_factor) ||
+            ContainsGatherWithUnalignedMinorSlice(analysis->fusion(),
+                                                  unroll_factor))) {
       unroll_factor /= 2;
     }
     // We have hit regressions in some cases when we don't unroll by at least

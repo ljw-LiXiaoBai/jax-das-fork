@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2017 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -1368,6 +1372,35 @@ HloInstruction::FusionKind PriorityFusion::ChooseKind(
   }
 }
 
+// Deduplicate identical instructions inside a merged fusion so cost estimates reflect post-CSE counts.
+void DeduplicateMergedFusion(HloComputation* comp) {
+  if (comp->instruction_count() > 128) {
+    return;
+  }
+  absl::flat_hash_map<std::pair<HloOpcode, int>, std::vector<HloInstruction*>>
+      seen;
+  for (HloInstruction* instr : comp->MakeInstructionPostOrder()) {
+    if (instr->opcode() == HloOpcode::kParameter ||
+        instr->opcode() == HloOpcode::kRng || instr->HasSideEffect() ||
+        !instr->called_computations().empty()) {
+      continue;
+    }
+    auto& bucket = seen[{instr->opcode(), instr->operand_count()}];
+    HloInstruction* duplicate = nullptr;
+    for (HloInstruction* cand : bucket) {
+      if (instr->Identical(*cand)) {
+        duplicate = cand;
+        break;
+      }
+    }
+    if (duplicate != nullptr) {
+      CHECK_OK(comp->ReplaceInstruction(instr, duplicate));
+    } else {
+      bucket.push_back(instr);
+    }
+  }
+}
+
 HloInstruction* PriorityFusion::Fuse(HloInstruction* producer,
                                      HloInstruction* consumer,
                                      bool use_multi_output_fusion) {
@@ -1395,6 +1428,8 @@ HloInstruction* PriorityFusion::Fuse(HloInstruction* producer,
     } else {
       fusion_instruction->MergeFusionInstruction(producer);
     }
+    DeduplicateMergedFusion(
+        fusion_instruction->fused_instructions_computation());
   } else {
     if (use_multi_output_fusion) {
       fusion_instruction->FuseInstructionIntoMultiOutput(producer);

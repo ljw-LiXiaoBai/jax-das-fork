@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -21,6 +25,7 @@ limitations under the License.
 #include <optional>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
@@ -46,6 +51,71 @@ limitations under the License.
 namespace xla::gpu {
 
 namespace {
+
+// Returns whether a bitcast only adds or removes size-1 dimensions.
+bool IsDegenerateBitcast(const HloInstruction* instr) {
+  return instr->opcode() == HloOpcode::kBitcast &&
+         ShapeUtil::EqualIgnoringElementType(
+             ShapeUtil::DropDegenerateDimensions(instr->operand(0)->shape()),
+             ShapeUtil::DropDegenerateDimensions(instr->shape()));
+}
+
+// Return true when common_param feeds gather start_indices and producer_param broadcasts along the same batch dimensions.
+bool SharesGatherBatchIndexing(const HloInstruction* common_param,
+                               const HloInstruction* producer_param) {
+  if (!ShapeUtil::EqualIgnoringElementType(
+          ShapeUtil::DropDegenerateDimensions(common_param->shape()),
+          ShapeUtil::DropDegenerateDimensions(producer_param->shape()))) {
+    return false;
+  }
+  // Find broadcast of producer_param through optional degenerate bitcasts.
+  const HloInstruction* bcast = nullptr;
+  const HloInstruction* cur = producer_param;
+  while (cur->user_count() == 1) {
+    const HloInstruction* user = cur->users().front();
+    if (IsDegenerateBitcast(user)) {
+      cur = user;
+      continue;
+    }
+    if (user->opcode() == HloOpcode::kBroadcast) {
+      bcast = user;
+    }
+    break;
+  }
+  if (bcast == nullptr) {
+    return false;
+  }
+  // Walk common_param users to find a gather whose batch dimensions match the broadcast dimensions.
+  std::vector<const HloInstruction*> worklist = {common_param};
+  absl::flat_hash_set<const HloInstruction*> visited = {common_param};
+  while (!worklist.empty()) {
+    const HloInstruction* node = worklist.back();
+    worklist.pop_back();
+    for (const HloInstruction* user : node->users()) {
+      if (user->opcode() == HloOpcode::kGather && user->operand(1) == node) {
+        if (!ShapeUtil::EqualIgnoringElementType(user->shape(),
+                                                 bcast->shape())) {
+          continue;
+        }
+        const auto& offset_dims =
+            user->gather_dimension_numbers().offset_dims();
+        std::vector<int64_t> batch_dims;
+        for (int64_t d = 0; d < user->shape().dimensions().size(); ++d) {
+          if (!absl::c_linear_search(offset_dims, d)) {
+            batch_dims.push_back(d);
+          }
+        }
+        if (absl::c_equal(batch_dims, bcast->dimensions())) {
+          return true;
+        }
+      } else if ((user->IsElementwise() || IsDegenerateBitcast(user)) &&
+                 visited.insert(user).second) {
+        worklist.push_back(user);
+      }
+    }
+  }
+  return false;
+}
 
 // Returns whether a fusion uses the parameter at the given index elementwise
 // from its root. Also works if 'fusion' is a multi-output fusion.
@@ -197,6 +267,11 @@ int64_t GpuPerformanceModelBase::GetOperandBytesAccessed(
   if (!instr->IsUserOf(operand)) {
     return 0;
   }
+  // Effective-scalar constants are inlined as immediates with zero memory read.
+  if (operand->opcode() == HloOpcode::kConstant &&
+      ShapeUtil::IsEffectiveScalar(operand->shape())) {
+    return 0;
+  }
 
   return cost_analysis->operand_bytes_accessed(*instr,
                                                instr->operand_index(operand));
@@ -259,9 +334,18 @@ float GpuPerformanceModelBase::GetCommonUtilization(
             consumer->operand_index(producer));
       }
       for (int64_t consumer_idx_of_producer : consumer_indices_of_producer) {
-        res += cost_analysis->CommonElementwiseUtilization(
-            consumer->fused_parameter(consumer_idx_of_common_operand),
-            consumer->fused_parameter(consumer_idx_of_producer));
+        const HloInstruction* common_param =
+            consumer->fused_parameter(consumer_idx_of_common_operand);
+        const HloInstruction* producer_param =
+            consumer->fused_parameter(consumer_idx_of_producer);
+        float common = cost_analysis->CommonElementwiseUtilization(
+            common_param, producer_param);
+        if (common == 0.f &&
+            SharesGatherBatchIndexing(common_param, producer_param)) {
+          common = cost_analysis->operand_utilization(*consumer,
+                                                      consumer_idx_of_producer);
+        }
+        res += common;
       }
       return res;
     }
@@ -295,9 +379,11 @@ int64_t GpuPerformanceModelBase::GetSharedOperandBytesAccessed(
   int64_t common_bytes_accessed =
       std::llround(operand_size * common_utilization);
 
-  return std::llround(bytes_accessed_by_producer *
-                      producer_utilization_by_consumer) +
-         bytes_accessed_by_consumer - common_bytes_accessed;
+  int64_t producer_bytes = std::llround(bytes_accessed_by_producer *
+                                        producer_utilization_by_consumer);
+  return std::max(bytes_accessed_by_consumer,
+                  producer_bytes + bytes_accessed_by_consumer -
+                      common_bytes_accessed);
 }
 
 /*static*/

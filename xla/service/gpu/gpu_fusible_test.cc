@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2018 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -1910,6 +1914,59 @@ ENTRY main {
   analysis = HloFusionAnalysis::Create(*root, device_info_b200);
   config = ComputeLoopFusionConfig(analysis, root->shape());
   EXPECT_EQ(config, 8);
+}
+
+TEST_F(GpuFusibleTest, ComputeLoopFusionConfigForGatherMinorSliceAlignment) {
+  ASSERT_OK_AND_ASSIGN(auto odd_module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+fused_gather {
+  w = bf16[32000,3073] parameter(0)
+  idx = s32[4096,1] parameter(1)
+  ROOT g = bf16[4096,1,3073] gather(w, idx), offset_dims={1,2},
+      collapsed_slice_dims={}, start_index_map={0}, index_vector_dim=1,
+      slice_sizes={1,3073}
+}
+
+ENTRY main {
+  w = bf16[32000,3073] parameter(0)
+  idx = s32[4096,1] parameter(1)
+  ROOT f = bf16[4096,1,3073] fusion(w, idx), kind=kLoop, calls=fused_gather
+}
+)"));
+  ASSERT_OK_AND_ASSIGN(auto aligned_module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+fused_gather {
+  w = bf16[32000,4096] parameter(0)
+  idx = s32[4096,1] parameter(1)
+  ROOT g = bf16[4096,1,4096] gather(w, idx), offset_dims={1,2},
+      collapsed_slice_dims={}, start_index_map={0}, index_vector_dim=1,
+      slice_sizes={1,4096}
+}
+
+ENTRY main {
+  w = bf16[32000,4096] parameter(0)
+  idx = s32[4096,1] parameter(1)
+  ROOT f = bf16[4096,1,4096] fusion(w, idx), kind=kLoop, calls=fused_gather
+}
+)"));
+  se::DeviceDescription device_info{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
+  device_info.set_gpu_compute_capability(
+      se::GpuComputeCapability(se::RocmComputeCapability("gfx936")));
+  const HloInstruction* odd_root =
+      odd_module->entry_computation()->root_instruction();
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(*odd_root, device_info),
+                odd_root->shape()),
+            4);
+
+  const HloInstruction* aligned_root =
+      aligned_module->entry_computation()->root_instruction();
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(*aligned_root, device_info),
+                aligned_root->shape()),
+            8);
 }
 
 TEST_F(GpuFusibleTest, ContainsScan) {
