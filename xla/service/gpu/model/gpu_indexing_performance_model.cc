@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -108,6 +112,9 @@ int64_t GetPaddedTileSize(absl::Span<int64_t const> tile_sizes) {
   return result;
 }
 
+// Defined below, next to the other launch heuristics; needed here to compute how many threads this tile will be spread over.
+int64_t GetNumWarps(int64_t largest_live_tile_size);
+
 // Checks if the tile is too large to fit in registers and would result in
 // spilling.
 //
@@ -115,44 +122,13 @@ int64_t GetPaddedTileSize(absl::Span<int64_t const> tile_sizes) {
 // heuristic tries to be safe and increase recall at the cost of precision.
 bool DoesTileFitInRegisters(int64_t tile_size,
                             const se::DeviceDescription& device_info) {
-  // This is a conservative estimate to make sure that we don't get a tile that
-  // is too big and results in register spills.
-  //
-  // We had the following reasoning for the value of this constant:
-  //  * Whenever a block needs to use a tile more than once, it needs to
-  //    either (1) load the tile from HBM several times, or (2) store the tile
-  //    in registers at the same time as some of the results. That is the case
-  //    for normalization diamonds for instance, where the input tile is used
-  //    twice.
-  //  * We expect kernels without reuse to benefit from smaller tile sizes
-  //    anyway.
-  //  * We use around 20% of the registers as working memory for indexing
-  //    computations and expensive instructions like exponential or cosine.
-  //
-  // This value was empirically determined in September 2024 and may change in
-  // the future.
-  constexpr double kFractionOfRegistersAvailableToStoreTile = 0.4;
+  // This is a conservative estimate to make sure that we don't get a tile that is too big and results in register spills.
+  constexpr int64_t kMaxTileElementsPerThread = 16;
 
-  // Register allocation happens at PTX->SASS level, so we can't know the exact
-  // number of registers used by a kernel. We make a few assumptions about the
-  // kernel we will generate (this may not hold in the future):
-  //
-  //  * We'll need at least 1 register to store 1 element of the tile.
-  //  * All values of the tile are live at the same time.
-  //  * If all values don't need to be live at the same time (for example to
-  //    compute a reduction), it will be modeled by an explicit loop with
-  //    smaller tiles inside during tiling propagation.
-  //
-  // TODO(b/363194951): Check how many registers we need for scratch memory
-  // for indexing computation and expensive instructions like exponential or
-  // cosine.
-  //
-  // TODO(b/363194951): Check how the number of registers used depends on the
-  // data type. `registers_per_block_limit()` returns the number of 32-bit
-  // registers. Check if 64-bit types need twice as many registers. Check if
-  // smaller types can fit into one register.
-  return tile_size <= kFractionOfRegistersAvailableToStoreTile *
-                          device_info.registers_per_block_limit();
+  const int64_t threads_per_block =
+      GetNumWarps(tile_size) * device_info.threads_per_warp();
+  return CeilOfRatio(tile_size, threads_per_block) <=
+         kMaxTileElementsPerThread;
 }
 
 // Calculates the number of blocks that access a specific region within a tiled

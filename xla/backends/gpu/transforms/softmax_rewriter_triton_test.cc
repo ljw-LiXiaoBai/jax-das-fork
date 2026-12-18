@@ -588,7 +588,7 @@ ENTRY main {
               se::CudaComputeCapability{se::CudaComputeCapability::kVolta, 0}),
           HloCostAnalysis::DefaultShapeSize, &alias_info_, &mlir_context_,
           /*only_fuse_if_profitable=*/false,
-          /*use_experimental_tiling=*/GetParam())
+  GetParam())
           .Run(module.get()),
       absl_testing::StatusIs(
           tsl::error::FAILED_PRECONDITION,
@@ -619,7 +619,7 @@ ENTRY main {
                                     HloCostAnalysis::DefaultShapeSize,
                                     &alias_info_, &mlir_context_,
                                     /*only_fuse_if_profitable=*/false,
-                                    /*use_experimental_tiling=*/GetParam())
+                            GetParam())
                   .Run(module.get())
                   .ok());
 }
@@ -1116,7 +1116,7 @@ ENTRY main {
         &alias_info_,
         &mlir_context_,
         /*only_fuse_if_profitable=*/false,
-        /*use_experimental_tiling=*/GetParam()};
+GetParam()};
 
     ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
     EXPECT_THAT(fusion_rewriter_without_cost_model.Run(module.get()),
@@ -1132,7 +1132,7 @@ ENTRY main {
         &alias_info_,
         &mlir_context_,
         /*only_fuse_if_profitable=*/true,
-        /*use_experimental_tiling=*/GetParam()};
+GetParam()};
 
     ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
     EXPECT_THAT(fusion_rewriter_with_cost_model.Run(module.get()),
