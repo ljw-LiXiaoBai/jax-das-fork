@@ -167,7 +167,14 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
           })) {
     // Do not unroll sub-byte types further for now.
     int64_t max_dtype_bits = 8;
+    const int64_t root_elems =
+        ShapeUtil::ElementsIn(analysis->fusion_root(0).shape());
     for (const HloInstruction* param : analysis->fusion().GetParameters()) {
+      // Skip small index/broadcast parameters (e.g., s32/s64 gather indices).
+      if (root_elems >= 64 &&
+          ShapeUtil::ElementsIn(param->shape()) * 8 < root_elems) {
+        continue;
+      }
       max_dtype_bits = std::max(
           max_dtype_bits, static_cast<int64_t>(primitive_util::StorageBitWidth(
                               param->shape().element_type())));
