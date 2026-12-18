@@ -26,7 +26,6 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
-#include "google/protobuf/any.pb.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -37,7 +36,9 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "google/protobuf/any.pb.h"
 #include "google/protobuf/text_format.h"
+#include "triton/Version.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/autotuner/codegen_backend.h"
 #include "xla/backends/gpu/autotuner/triton/cost_model_config_optimization.h"
@@ -67,12 +68,12 @@ limitations under the License.
 #include "xla/service/gpu/model/triton_emitter_constraints.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/service/instruction_fusion.h"
+#include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
-#include "triton/Version.h"
 
 namespace xla {
 namespace gpu {
@@ -156,7 +157,37 @@ TritonBackend::GetSupportedGemmConfigs(const HloInstruction& instr) {
   const HloInstruction* dot_instr = hlo_query::GetFirstInstructionWithOpcode(
       *instr.fused_instructions_computation(), HloOpcode::kDot);
   if (dot_instr != nullptr) {
-    return GetSupportedConfigsForDot(dot_instr);
+    ABSL_ASSIGN_OR_RETURN(std::vector<TritonGemmConfig> configs,
+                          GetSupportedConfigsForDot(dot_instr));
+    const auto& gpu_cc =
+        target_config().device_description.gpu_compute_capability();
+    // Group independent output tiles to improve RHS panel reuse.
+    if (gpu_cc.IsRocm() && gpu_cc.rocm_compute_capability()->hcu_768_vgpr() &&
+        !debug_options().xla_gpu_experimental_enable_tiling_propagation() &&
+        dot_instr->shape().IsArray() &&
+        dot_instr->shape().dimensions().size() == 2 &&
+        dot_instr->shape().is_static() &&
+        dot_instr->operand(0)->shape().element_type() == F32 &&
+        dot_instr->operand(1)->shape().element_type() == F32 &&
+        dot_instr->shape().element_type() == F32 &&
+        ShapeUtil::Compatible(dot_instr->shape(), instr.shape())) {
+      const int64_t num_configs = configs.size();
+      for (int64_t i = 0; i < num_configs; ++i) {
+        const TritonGemmConfig base = configs[i];
+        const int64_t m_tiles = CeilOfRatio<int64_t>(
+            dot_instr->shape().dimensions(0), base.block_m);
+        const int64_t n_tiles = CeilOfRatio<int64_t>(
+            dot_instr->shape().dimensions(1), base.block_n);
+        if (n_tiles <= 1) continue;
+        for (int group_size : {2, 4, 8}) {
+          if (m_tiles < group_size) continue;
+          TritonGemmConfig grouped = base;
+          grouped.group_size = group_size;
+          configs.push_back(grouped);
+        }
+      }
+    }
+    return configs;
   }
   const HloInstruction* scaled_dot_instr =
       hlo_query::GetFirstInstructionWithOpcode(

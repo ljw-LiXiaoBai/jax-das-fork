@@ -1178,6 +1178,60 @@ absl::StatusOr<std::vector<TensorValue>> EmitTiledComputation(
 
 namespace {
 
+struct GroupedDotGrid {
+  int64_t m;
+  int64_t n;
+  int64_t group_size;
+};
+
+std::optional<GroupedDotGrid> GetGroupedDotGrid(
+    const HloFusionInstruction& fusion) {
+  auto config = fusion.backend_config<gpu::GpuBackendConfig>();
+  if (!config.ok()) return std::nullopt;
+  const auto& block =
+      config->fusion_backend_config().block_level_fusion_config();
+  if (block.group_size() <= 1 || block.output_tiles_size() != 1 ||
+      block.output_tiles(0).sizes_size() != 2 || !fusion.shape().IsArray() ||
+      fusion.shape().dimensions().size() != 2 || !fusion.shape().is_static()) {
+    return std::nullopt;
+  }
+  const HloInstruction* dot = nullptr;
+  for (const auto* instr :
+       fusion.fused_instructions_computation()->instructions()) {
+    if (instr->opcode() == HloOpcode::kDot) {
+      if (dot != nullptr) return std::nullopt;
+      dot = instr;
+    }
+  }
+  if (dot == nullptr || dot->shape().dimensions().size() != 2 ||
+      !ShapeUtil::Compatible(dot->shape(), fusion.shape()))
+    return std::nullopt;
+  const int64_t block_m = block.output_tiles(0).sizes(0);
+  const int64_t block_n = block.output_tiles(0).sizes(1);
+  if (block_m <= 0 || block_n <= 0) return std::nullopt;
+  const int64_t m = CeilOfRatio(fusion.shape().dimensions(0), block_m);
+  const int64_t n = CeilOfRatio(fusion.shape().dimensions(1), block_n);
+  if (m <= 1 || n <= 1) return std::nullopt;
+  return GroupedDotGrid{m, n, block.group_size()};
+}
+
+// Reorder independent output tiles to reuse RHS panels across nearby M tiles.
+Value GroupDotTiles(mlir::ImplicitLocOpBuilder& b, const GroupedDotGrid& grid,
+                    Value tile_id) {
+  Value gs = MakeIndex(b, grid.group_size);
+  Value npn = MakeIndex(b, grid.n);
+  Value group_width = arith::MulIOp::create(b, gs, npn);
+  Value group_id = arith::DivSIOp::create(b, tile_id, group_width);
+  Value first_m = arith::MulIOp::create(b, group_id, gs);
+  Value group_m = arith::MinSIOp::create(
+      b, arith::SubIOp::create(b, MakeIndex(b, grid.m), first_m), gs);
+  Value rem = arith::RemSIOp::create(b, tile_id, group_width);
+  Value pid_m = arith::AddIOp::create(b, first_m,
+                                      arith::RemSIOp::create(b, rem, group_m));
+  Value pid_n = arith::DivSIOp::create(b, rem, group_m);
+  return arith::AddIOp::create(b, arith::MulIOp::create(b, pid_m, npn), pid_n);
+}
+
 absl::Status EmitGeneric(mlir::OpBuilder builder,
                          const HloFusionInstruction& fusion,
                          const SymbolicTileAnalysis& symbolic_tile_analysis,
@@ -1213,7 +1267,9 @@ absl::Status EmitGeneric(mlir::OpBuilder builder,
   // Whenever it is not true that one of the operands can fit fully in cache, it
   // is more beneficial to use a "planar snake" space-filling curve to optimize
   // L2 cache hits, but this is not implemented yet.
-  if (roots.size() == 1 && root->opcode() == HloOpcode::kDot) {
+  const auto grouped_grid = GetGroupedDotGrid(fusion);
+  if (!grouped_grid.has_value() && roots.size() == 1 &&
+      root->opcode() == HloOpcode::kDot) {
     int64_t lhs_bytes_size =
         Product(root->operand(0)->shape().dimensions()) *
         primitive_util::ByteWidth(root->operand(0)->shape().element_type());
@@ -1244,6 +1300,9 @@ absl::Status EmitGeneric(mlir::OpBuilder builder,
           << tiled_hlo_computation.ToString();
 
   Value tile_id = fn.getProgramId();
+  if (grouped_grid.has_value()) {
+    tile_id = GroupDotTiles(b, *grouped_grid, tile_id);
+  }
   absl::flat_hash_map<const TiledHloInstruction*, TensorValue> values;
   ABSL_ASSIGN_OR_RETURN(auto results,
                    EmitTiledComputation(b, fusion, tiled_hlo_computation, fn,

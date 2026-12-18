@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,6 +19,9 @@ limitations under the License.
 
 #include "xla/backends/gpu/autotuner/triton.h"
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <memory>
@@ -24,15 +31,16 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_replace.h"
 #include "absl/time/time.h"
-#include "mlir/IR/MLIRContext.h"
 #include "google/protobuf/text_format.h"
+#include "mlir/IR/MLIRContext.h"
+#include "tsl/platform/path.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/autotuner/codegen_backend.h"
 #include "xla/backends/gpu/target_config/target_config.h"
@@ -49,12 +57,12 @@ limitations under the License.
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/platform.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/testing/temporary_directory.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
 #include "xla/xla.pb.h"
-#include "tsl/platform/path.h"
 
 namespace xla {
 namespace gpu {
@@ -161,6 +169,45 @@ class TritonBackendTest : public HloHardwareIndependentTestBase,
   TritonBackend backend_;
   mlir::MLIRContext mlir_context_;
 };
+
+TEST_P(TritonBackendTest, GroupedDotCandidatesFollowArchitectureAndDtype) {
+  for (const char* arch : {"gfx936", "gfx938", "gfx90a"}) {
+    target_config_.device_description.set_gpu_compute_capability(
+        se::GpuComputeCapability{se::RocmComputeCapability{arch}});
+    for (const char* dtype : {"f32", "f16", "bf16"}) {
+      SCOPED_TRACE(absl::StrCat(arch, ":", dtype));
+      ASSERT_OK_AND_ASSIGN(auto module,
+                           ParseAndReturnVerifiedModule(absl::StrReplaceAll(
+                               kSimpleGemmFusionHlo, {{"f32", dtype}})));
+      ASSERT_OK_AND_ASSIGN(
+          auto configs, backend_.GetSupportedConfigs(
+                            *module->entry_computation()->root_instruction()));
+      const bool has_grouped = std::any_of(
+          configs.begin(), configs.end(),
+          [](const auto& config) { return config->triton().group_size() > 1; });
+      const bool expected = std::string(arch) != "gfx90a" &&
+                            std::string(dtype) == "f32" && !GetParam();
+      EXPECT_EQ(has_grouped, expected);
+      EXPECT_TRUE(
+          std::any_of(configs.begin(), configs.end(), [](const auto& config) {
+            return config->triton().group_size() <= 1;
+          }));
+    }
+  }
+}
+
+TEST_P(TritonBackendTest, CudaKeepsUngroupedDotCandidates) {
+  target_config_.device_description.set_gpu_compute_capability(
+      se::GpuComputeCapability{se::CudaComputeCapability::Ampere()});
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kSimpleGemmFusionHlo));
+  ASSERT_OK_AND_ASSIGN(auto configs,
+                       backend_.GetSupportedConfigs(
+                           *module->entry_computation()->root_instruction()));
+  for (const auto& config : configs) {
+    EXPECT_LE(config->triton().group_size(), 1);
+  }
+}
 
 TEST_P(TritonBackendTest, GetSupportedConfigs) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,

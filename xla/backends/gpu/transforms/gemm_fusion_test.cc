@@ -19,25 +19,30 @@ limitations under the License.
 
 #include "xla/backends/gpu/transforms/gemm_fusion.h"
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <tuple>
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/autotuning.pb.h"
+#include "xla/debug_options_flags.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/service/gpu/triton_fusion_analysis.h"
+#include "xla/service/hlo_verifier.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
@@ -2762,6 +2767,101 @@ ENTRY e {
   ASSERT_THAT(GemmFusion(gpu_version_).Run(module.get()), IsOkAndHolds(true));
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               GmockMatch(m::Fusion(m::Concatenate(), m::Parameter())));
+}
+
+TEST(GpuRegularGatherRegression, RegularRowBroadcastUsesTileableFusion) {
+  auto ParseTestHlo = [](std::string text,
+                         const HloModuleConfig& config = HloModuleConfig{}) {
+    std::istringstream lines(text);
+    std::string line, normalized;
+    while (std::getline(lines, line)) {
+      auto equal = line.find('=');
+      if (equal != std::string::npos) line.replace(equal, 1, " = ");
+      normalized += line + "\n";
+    }
+    return ParseAndReturnUnverifiedModule(normalized, config);
+  };
+  int count = 0;
+  for (const char* arch : {"gfx936", "gfx938", "gfx90a", "cuda"}) {
+    for (const char* dtype : {"f32", "f16", "bf16"}) {
+      std::string d = dtype;
+      HloModuleConfig config;
+      auto options = GetDebugOptionsFromFlags();
+      options.set_xla_gpu_experimental_gemm_fusion_v2(false);
+      options.set_xla_gpu_gemm_rewrite_size_threshold(0);
+      options.set_xla_gpu_triton_gemm_any(true);
+      config.set_debug_options(options);
+      auto module = ParseTestHlo(
+          "HloModule fusion\nENTRY main {\n x=" + d +
+              "[64,128]{1,0} parameter(0)\n w=" + d +
+              "[128,128]{1,0} parameter(1)\n b=" + d +
+              "[64,4,128]{2,1,0} broadcast(x), dimensions={0,2}\n r=" + d +
+              "[256,128]{1,0} bitcast(b)\n ROOT dot=" + d +
+              "[256,128]{1,0} dot(r,w), lhs_contracting_dims={1}, "
+              "rhs_contracting_dims={0}\n}",
+          config);
+      ASSERT_TRUE(module.ok());
+      auto cc =
+          std::string(arch) == "cuda"
+              ? se::GpuComputeCapability{se::CudaComputeCapability::Ampere()}
+              : se::GpuComputeCapability{se::RocmComputeCapability{arch}};
+      auto changed = gpu::GemmFusion(cc).Run(module->get());
+      ASSERT_TRUE(changed.ok());
+      ASSERT_TRUE(HloVerifier(true, false).Run(module->get()).ok());
+      bool fused_broadcast = false;
+      for (auto* computation : (*module)->computations())
+        if (computation->IsFusionComputation())
+          for (auto* op : computation->instructions())
+            if (op->opcode() == HloOpcode::kBroadcast &&
+                op->operand(0)->shape().dimensions().size() == 2)
+              fused_broadcast = true;
+      const bool expected =
+          (std::string(arch) == "gfx936" || std::string(arch) == "gfx938") &&
+          d == "f32";
+      ASSERT_TRUE(fused_broadcast == expected);
+      ++count;
+    }
+  }
+  {
+    HloModuleConfig config;
+    auto options = GetDebugOptionsFromFlags();
+    options.set_xla_gpu_experimental_gemm_fusion_v2(false);
+    options.set_xla_gpu_triton_gemm_any(true);
+    options.set_xla_gpu_gemm_rewrite_size_threshold(0);
+    config.set_debug_options(options);
+    auto module = ParseTestHlo(R"(
+HloModule dependent_dots
+ENTRY main {
+ x = f32[64,128]{1,0} parameter(0)
+ we = f32[128,128]{1,0} parameter(1)
+ wg = f32[128,4]{1,0} parameter(2)
+ repeated = f32[64,4,128]{2,1,0} broadcast(x), dimensions={0,2}
+ rows = f32[256,128]{1,0} bitcast(repeated)
+ expert = f32[256,128]{1,0} dot(rows,we), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+ router = f32[64,4]{1,0} dot(x,wg), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+ gates = f32[256]{0} bitcast(router)
+ weights = f32[256,128]{1,0} broadcast(gates), dimensions={0}
+ ROOT out = f32[256,128]{1,0} multiply(expert,weights)
+}
+)",
+                               config);
+    ASSERT_TRUE(module.ok());
+    auto changed = gpu::GemmFusion(se::GpuComputeCapability{
+                                       se::RocmComputeCapability{"gfx936"}})
+                       .Run(module->get());
+    ASSERT_TRUE(changed.ok() && *changed);
+    ASSERT_TRUE(HloVerifier(true, false).Run(module->get()).ok());
+    for (auto* op : (*module)->entry_computation()->instructions())
+      ASSERT_TRUE(op->opcode() != HloOpcode::kDot);
+    int fused_dots = 0;
+    for (auto* comp : (*module)->computations())
+      if (comp->IsFusionComputation())
+        for (auto* op : comp->instructions())
+          fused_dots += op->opcode() == HloOpcode::kDot;
+    ASSERT_TRUE(fused_dots == 2);
+    ++count;
+  }
+  EXPECT_EQ(count, 13);
 }
 
 }  // namespace

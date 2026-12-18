@@ -2075,6 +2075,45 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateDotFusionV2(
 
 }  // namespace
 
+// The legacy dimension-order analysis cannot represent a repeated fragment of the non-contracting LHS dimension.
+bool HasRegularRowBroadcast(const HloDotInstruction& dot,
+                            const se::GpuComputeCapability& gpu_version) {
+  const auto* rocm = gpu_version.rocm_compute_capability();
+  const auto& dims = dot.dot_dimension_numbers();
+  if (rocm == nullptr || !rocm->hcu_768_vgpr() ||
+      dot.shape().element_type() != F32 || dot.shape().is_dynamic() ||
+      dot.shape().dimensions().size() != 2 ||
+      !dims.lhs_batch_dimensions().empty() ||
+      !dims.rhs_batch_dimensions().empty() ||
+      dims.lhs_contracting_dimensions_size() != 1 ||
+      dims.lhs_contracting_dimensions(0) != 1 ||
+      dims.rhs_contracting_dimensions_size() != 1 ||
+      dims.rhs_contracting_dimensions(0) != 0) {
+    return false;
+  }
+  const HloInstruction* lhs = dot.operand(0);
+  if (lhs->shape().element_type() != F32 ||
+      dot.operand(1)->shape().element_type() != F32 ||
+      lhs->shape().dimensions().size() != 2 ||
+      dot.operand(1)->shape().dimensions().size() != 2 ||
+      !HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kReshape>(lhs)) {
+    return false;
+  }
+  const HloInstruction* broadcast = lhs->operand(0);
+  if (broadcast->opcode() != HloOpcode::kBroadcast ||
+      broadcast->shape().dimensions().size() != 3 ||
+      broadcast->shape().is_dynamic() || broadcast->dimensions().size() != 2 ||
+      broadcast->dimensions(0) != 0 || broadcast->dimensions(1) != 2 ||
+      broadcast->shape().dimensions(1) <= 1 ||
+      (broadcast->shape().dimensions(1) &
+       (broadcast->shape().dimensions(1) - 1)) != 0 ||
+      lhs->shape().dimensions(1) != broadcast->shape().dimensions(2)) {
+    return false;
+  }
+  return lhs->shape().dimensions(0) ==
+         broadcast->shape().dimensions(0) * broadcast->shape().dimensions(1);
+}
+
 // Fuses dot and the compatible and profitable to fuse operations around it
 // into a new fusion computation.
 absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateDotFusion(
@@ -2092,6 +2131,14 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateDotFusion(
           .debug_options()
           .xla_gpu_experimental_gemm_fusion_v2()) {
     return CreateDotFusionV2(dot, gpu_version, name);
+  }
+
+  if (HasRegularRowBroadcast(dot, gpu_version)) {
+    ABSL_ASSIGN_OR_RETURN(auto fusion,
+                          CreateDotFusionV2(dot, gpu_version, name));
+    if (std::holds_alternative<Fusion>(fusion)) {
+      return fusion;
+    }
   }
 
   HloComputation::Builder builder(name);
@@ -2314,8 +2361,35 @@ class GemmFusionVisitor : public DfsHloRewriteVisitor {
 
 absl::StatusOr<bool> RunOnComputation(
     HloComputation* computation, const se::GpuComputeCapability& gpu_version) {
+  // Fusing an epilogue can introduce a dependency on another dot which the DFS visitor has not reached yet.
+  bool uses_tileable_fusion = computation->parent()
+                                  ->config()
+                                  .debug_options()
+                                  .xla_gpu_experimental_gemm_fusion_v2();
+  std::vector<int32_t> dots;
+  for (HloInstruction* instruction : computation->MakeInstructionPostOrder()) {
+    if (HloPredicateIsOp<HloOpcode::kDot, HloOpcode::kScaledDot>(instruction)) {
+      dots.push_back(instruction->local_id());
+      if (instruction->opcode() == HloOpcode::kDot) {
+        uses_tileable_fusion |= HasRegularRowBroadcast(
+            *Cast<HloDotInstruction>(instruction), gpu_version);
+      }
+    }
+  }
   GemmFusionVisitor visitor(gpu_version);
-  ABSL_RETURN_IF_ERROR(computation->Accept(&visitor));
+  if (!uses_tileable_fusion) {
+    ABSL_RETURN_IF_ERROR(computation->Accept(&visitor));
+    return visitor.changed();
+  }
+  for (int32_t id : dots) {
+    HloInstruction* instruction = computation->GetInstructionWithLocalId(id);
+    if (instruction == nullptr) continue;
+    if (instruction->opcode() == HloOpcode::kDot) {
+      ABSL_RETURN_IF_ERROR(visitor.HandleDot(instruction));
+    } else {
+      ABSL_RETURN_IF_ERROR(visitor.HandleScaledDot(instruction));
+    }
+  }
   return visitor.changed();
 }
 

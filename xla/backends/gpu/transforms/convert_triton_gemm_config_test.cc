@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -69,6 +73,31 @@ class ConvertTritonGemmConfigTest : public HloHardwareIndependentTestBase,
     return module;
   }
 };
+
+TEST_P(ConvertTritonGemmConfigTest, PreservesGroupedTileScheduling) {
+  const char* hlo = R"(
+dot {
+  lhs = f32[513,128] parameter(0)
+  rhs = f32[128,385] parameter(1)
+  ROOT dot = f32[513,385] dot(lhs, rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+ENTRY entry {
+  lhs = f32[513,128] parameter(0)
+  rhs = f32[128,385] parameter(1)
+  ROOT fusion = f32[513,385] fusion(lhs, rhs), kind=kCustom, calls=dot,
+    backend_config={"fusion_backend_config":{"kind":"__triton_gemm",
+      "triton_gemm_config":{"block_m":"64","block_n":"64","block_k":"32",
+        "num_stages":"1","num_warps":"4","num_ctas":"1","group_size":"4"}}}
+})";
+  auto module = RunConvertTritonGemmConfig(hlo);
+  ASSERT_OK_AND_ASSIGN(auto config, module->entry_computation()
+                                        ->root_instruction()
+                                        ->backend_config<GpuBackendConfig>());
+  EXPECT_EQ(
+      config.fusion_backend_config().block_level_fusion_config().group_size(),
+      4);
+}
 
 TEST_P(ConvertTritonGemmConfigTest, BasicDot) {
   absl::string_view hlo = R"(

@@ -47,6 +47,8 @@ class GpuAlgebraicSimplifierVisitor : public AlgebraicSimplifierVisitor {
   absl::Status HandleAdd(HloInstruction* add) override;
   absl::Status HandleConvert(HloInstruction* convert) override;
   absl::Status HandleGetTupleElement(HloInstruction* result) override;
+  absl::Status HandleGather(HloInstruction* gather) override;
+  absl::Status HandleScatter(HloInstruction* scatter) override;
 
  private:
   // Returns true if the dot precision config is supported by simplifier.

@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2022 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -265,8 +269,11 @@ absl::Status GpuHloCostAnalysis::FusionCalculateUtilizations(
       const HloInstruction* operand = instr->operand(operand_idx);
       if ((instr->IsElementwise() ||
            (instr->opcode() == HloOpcode::kBitcast &&
-            ShapeUtil::EqualIgnoringElementType(instr->operand(0)->shape(),
-                                                instr->shape()))) ||
+            (ShapeUtil::EqualIgnoringElementType(instr->operand(0)->shape(),
+                                                 instr->shape()) ||
+             ShapeUtil::EqualIgnoringElementType(
+                 ShapeUtil::DropDegenerateDimensions(operand->shape()),
+                 ShapeUtil::DropDegenerateDimensions(instr->shape()))))) ||
           instr->opcode() == HloOpcode::kTuple ||
           instr->opcode() == HloOpcode::kGetTupleElement) {
         for (const HloInstruction* r : elementwise_use_roots_[instr]) {

@@ -215,6 +215,37 @@ INSTANTIATE_TEST_SUITE_P(WarpSpecializationTritonEmitterTestSuite,
                            return TilingParametersToString(info.param);
                          });
 
+TEST_P(TritonEmitterTestWithTilingParam, GroupedDotHandlesPartialTiles) {
+  if (EnableTilingPropagation()) {
+    GTEST_SKIP() << "Grouped ordinary dots use the symbolic tiling emitter.";
+  }
+  const char* hlo = R"(
+computation {
+  lhs = f32[513,65]{1,0} parameter(0)
+  rhs = f32[65,385]{1,0} parameter(1)
+  weights = f32[513,385]{1,0} parameter(2)
+  dot = f32[513,385]{1,0} dot(lhs, rhs), lhs_contracting_dims={1},
+      rhs_contracting_dims={0}, backend_config={"sizes":["32"]}
+  ROOT result = f32[513,385]{1,0} multiply(dot, weights)
+}
+ENTRY entry {
+  lhs = f32[513,65]{1,0} parameter(0)
+  rhs = f32[65,385]{1,0} parameter(1)
+  weights = f32[513,385]{1,0} parameter(2)
+  ROOT fusion = f32[513,385]{1,0} fusion(lhs, rhs, weights), kind=kCustom,
+    calls=computation, backend_config={"fusion_backend_config":{
+      "kind":"__triton_nested_gemm_fusion","block_level_fusion_config":{
+        "num_warps":"4","num_ctas":1,"num_stages":1,
+        "output_tiles":[{"sizes":["64","64"]}],"group_size":0}}}
+})";
+  ASSERT_OK_AND_ASSIGN(auto original, ParseAndReturnVerifiedModule(hlo));
+  ASSERT_OK_AND_ASSIGN(auto grouped,
+                       ParseAndReturnVerifiedModule(absl::StrReplaceAll(
+                           hlo, {{"\"group_size\":0", "\"group_size\":4"}})));
+  EXPECT_TRUE(RunAndCompareTwoModules(std::move(original), std::move(grouped),
+                                      kExactMatch, /*run_hlo_passes=*/false));
+}
+
 TEST_P(TritonEmitterTestWithTilingParam, BitcastReduceWithStride4Tiling) {
   constexpr absl::string_view kHloText = R"(
 HloModule m

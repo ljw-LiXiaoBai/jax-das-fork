@@ -19,18 +19,30 @@ limitations under the License.
 
 #include "xla/backends/gpu/transforms/algebraic_simplifier.h"
 
-#include <string>
-#include <utility>
-
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
+#include "xla/literal_util.h"
+#include "xla/service/hlo_verifier.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
@@ -625,6 +637,251 @@ TEST_F(
   )";
   TF_ASSERT_OK_AND_ASSIGN(bool matched, RunFileCheck(m->ToString(), kPattern));
   EXPECT_TRUE(matched);
+}
+
+absl::StatusOr<std::unique_ptr<HloModule>> RegularScatterModule(
+    int64_t groups, const std::string& dtype = "f32",
+    const std::string& indices_kind = "regular",
+    const std::string& reducer = "add") {
+  const std::string m = std::to_string(3 * groups);
+  std::string indices = " i = s32[" + m +
+                        ",1] iota(), iota_dimension=0\n"
+                        " divisor = s32[] constant(" +
+                        std::to_string(groups) +
+                        ")\n"
+                        " divisor_b = s32[" +
+                        m +
+                        ",1] broadcast(divisor), dimensions={}\n"
+                        " idx = s32[" +
+                        m + ",1] divide(i,divisor_b)\n";
+  if (indices_kind == "parameter")
+    indices = " idx = s32[" + m + ",1] parameter(2)\n";
+  if (indices_kind == "irregular")
+    indices = " idx = s32[" + m + ",1] iota(), iota_dimension=0\n";
+  const std::string hlo =
+      "HloModule scatter_groups\ncombine {\n a = " + dtype +
+      "[] parameter(0)\n b = " + dtype +
+      "[] parameter(1)\n ROOT out = " + dtype + "[] " + reducer +
+      "(a,b)\n}\nENTRY main {\n init = " + dtype +
+      "[3,5] parameter(0)\n updates = " + dtype + "[" + m +
+      ",1,5] parameter(1)\n" + indices + " ROOT result = " + dtype +
+      "[3,5] scatter(init,idx,updates), update_window_dims={1,2}, "
+      "inserted_window_dims={}, scatter_dims_to_operand_dims={0}, "
+      "index_vector_dim=1, to_apply=combine\n}\n";
+  ABSL_ASSIGN_OR_RETURN(auto module, ParseAndReturnUnverifiedModule(hlo));
+  ABSL_RETURN_IF_ERROR(HloVerifier(false, false).Run(module.get()).status());
+  return module;
+}
+
+TEST(GpuRegularScatterTest, PreservesInitialOperandAndAllUpdates) {
+  for (int64_t group : {2, 3, 4, 8, 16}) {
+    auto module = RegularScatterModule(group);
+    ASSERT_TRUE(module.ok()) << module.status();
+    auto init = LiteralUtil::CreateFull<float>({3, 5}, 0.5f);
+    auto updates = LiteralUtil::CreateFull<float>({3 * group, 1, 5}, 0.25f);
+    HloEvaluator evaluator;
+    auto before = evaluator.Evaluate(**module, {&init, &updates});
+    ASSERT_TRUE(before.ok()) << before.status();
+    AlgebraicSimplifierOptions options;
+    auto changed =
+        GpuAlgebraicSimplifier(
+            options,
+            se::GpuComputeCapability(se::RocmComputeCapability("gfx936")))
+            .Run(module->get());
+    ASSERT_TRUE(changed.ok()) << changed.status();
+    EXPECT_TRUE(*changed);
+    EXPECT_EQ((*module)->entry_computation()->root_instruction()->opcode(),
+              HloOpcode::kAdd);
+    ASSERT_TRUE(HloVerifier(false, false).Run(module->get()).ok());
+    HloEvaluator after_evaluator;
+    auto after = after_evaluator.Evaluate(**module, {&init, &updates});
+    ASSERT_TRUE(after.ok()) << after.status();
+    EXPECT_EQ(before->ToProto().SerializeAsString(),
+              after->ToProto().SerializeAsString());
+    auto again =
+        GpuAlgebraicSimplifier(
+            options,
+            se::GpuComputeCapability(se::RocmComputeCapability("gfx936")))
+            .Run(module->get());
+    ASSERT_TRUE(again.ok()) << again.status();
+    ASSERT_TRUE(HloVerifier(false, false).Run(module->get()).ok());
+  }
+}
+
+TEST(GpuRegularScatterTest, RetainsFallbackForUnprovenInputs) {
+  for (int variant = 0; variant < 9; ++variant) {
+    const int64_t group = variant == 0 ? 17 : 4;
+    auto module = RegularScatterModule(group,
+                                       variant == 1   ? "f16"
+                                       : variant == 2 ? "bf16"
+                                                      : "f32",
+                                       variant == 3   ? "parameter"
+                                       : variant == 4 ? "irregular"
+                                                      : "regular",
+                                       variant == 5 ? "multiply" : "add");
+    ASSERT_TRUE(module.ok()) << module.status();
+    AlgebraicSimplifierOptions options;
+    options.set_is_layout_sensitive(variant == 8);
+    auto changed =
+        GpuAlgebraicSimplifier(
+            options,
+            variant == 6
+                ? se::GpuComputeCapability(se::CudaComputeCapability::Ampere())
+                : se::GpuComputeCapability(se::RocmComputeCapability(
+                      variant == 7 ? "gfx942" : "gfx936")))
+            .Run(module->get());
+    ASSERT_TRUE(changed.ok()) << changed.status();
+    EXPECT_EQ((*module)->entry_computation()->root_instruction()->opcode(),
+              HloOpcode::kScatter)
+        << variant;
+    ASSERT_TRUE(HloVerifier(false, false).Run(module->get()).ok());
+  }
+}
+
+TEST(GpuRegularScatterTest, PreservesZeroSignsWithNegativeZeroUpdates) {
+  for (int pattern = 0; pattern < 3; ++pattern) {
+    auto module = RegularScatterModule(4);
+    ASSERT_TRUE(module.ok()) << module.status();
+    auto* comp = (*module)->entry_computation();
+    auto* initial = comp->parameter_instruction(0);
+    auto init = LiteralUtil::CreateFull<float>({3, 5}, 0.0f);
+    for (int64_t i = 0; i < 15; ++i) {
+      if (pattern == 1 || (pattern == 2 && i % 2 == 0)) {
+        init.data<float>()[i] = -0.0f;
+      }
+    }
+    auto* zero =
+        comp->AddInstruction(HloInstruction::CreateConstant(init.Clone()));
+    ASSERT_TRUE(initial->ReplaceAllUsesWith(zero).ok());
+    AlgebraicSimplifierOptions options;
+    GpuAlgebraicSimplifier pass(
+        options, se::GpuComputeCapability(se::RocmComputeCapability("gfx936")));
+    ASSERT_TRUE(pass.Run(module->get()).ok());
+    ASSERT_TRUE(pass.Run(module->get()).ok());
+    ASSERT_TRUE(HloVerifier(false, false).Run(module->get()).ok());
+    auto updates = LiteralUtil::CreateFull<float>({12, 1, 5}, -0.0f);
+    HloEvaluator evaluator;
+    auto result = evaluator.Evaluate(**module, {&init, &updates});
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(result->ToProto().SerializeAsString(),
+              init.ToProto().SerializeAsString());
+  }
+}
+
+TEST(GpuRegularGatherRegression, RegularGatherPreservesBitsAndChecksPattern) {
+  auto ParseTestHlo = [](std::string text,
+                         const HloModuleConfig& config = HloModuleConfig{}) {
+    std::istringstream lines(text);
+    std::string line, normalized;
+    while (std::getline(lines, line)) {
+      auto equal = line.find('=');
+      if (equal != std::string::npos) line.replace(equal, 1, " = ");
+      normalized += line + "\n";
+    }
+    return ParseAndReturnUnverifiedModule(normalized, config);
+  };
+  int count = 0;
+  for (int repeats : {2, 4, 8, 16, 32}) {
+    for (bool collapsed : {false, true}) {
+      for (bool rank3 : {false, true}) {
+        const std::string n = std::to_string(3 * repeats);
+        const std::string tail = rank3 ? "2,5" : "5";
+        const std::string offsets =
+            collapsed ? (rank3 ? "1,2" : "1") : (rank3 ? "1,2,3" : "1,2");
+        std::string hlo =
+            "HloModule regular\nENTRY main {\n x=f32[3," + tail +
+            "] parameter(0)\n i=s32[" + n +
+            ",1] iota(), iota_dimension=0\n c=s32[] constant(" +
+            std::to_string(repeats) + ")\n b=s32[" + n +
+            ",1] broadcast(c), dimensions={}\n idx=s32[" + n +
+            ",1] divide(i,b)\n ROOT g=f32[" + n + "," +
+            (collapsed ? "" : "1,") + tail + "] gather(x,idx), offset_dims={" +
+            offsets + "}, collapsed_slice_dims={" + (collapsed ? "0" : "") +
+            "}, start_index_map={0}, index_vector_dim=1, slice_sizes={1," +
+            tail + "}\n}";
+        auto module = ParseTestHlo(hlo);
+        ASSERT_TRUE(module.ok());
+        ASSERT_TRUE(HloVerifier(false, false).Run(module->get()).ok());
+        auto input = rank3 ? LiteralUtil::CreateFull<float>({3, 2, 5}, 0)
+                           : LiteralUtil::CreateFull<float>({3, 5}, 0);
+        const uint32_t bits[] = {0,          0x80000000, 0x7f800000,
+                                 0xff800000, 0x7fc01234, 1,
+                                 0x3f800000, 0xbf800000};
+        for (int64_t i = 0; i < input.element_count(); ++i)
+          std::memcpy(&input.data<float>()[i], &bits[i % 8], 4);
+        HloEvaluator eval;
+        auto before = eval.Evaluate(**module, {&input});
+        ASSERT_TRUE(before.ok());
+        gpu::GpuAlgebraicSimplifier pass(
+            AlgebraicSimplifierOptions{},
+            se::GpuComputeCapability{se::RocmComputeCapability{"gfx936"}});
+        auto changed = pass.Run(module->get());
+        ASSERT_TRUE(changed.ok() && *changed);
+        ASSERT_TRUE(
+            (*module)->entry_computation()->root_instruction()->opcode() !=
+            HloOpcode::kGather);
+        ASSERT_TRUE(HloVerifier(false, false).Run(module->get()).ok());
+        HloEvaluator eval_after;
+        auto after = eval_after.Evaluate(**module, {&input});
+        ASSERT_TRUE(after.ok());
+        ASSERT_TRUE(before->ToProto().SerializeAsString() ==
+                    after->ToProto().SerializeAsString());
+        ++count;
+      }
+    }
+  }
+  for (int variant = 0; variant < 6; ++variant) {
+    std::string idx = variant == 0 ? "idx=s32[12,1] parameter(1)"
+                      : variant == 1
+                          ? "idx=s32[12,1] iota(), iota_dimension=0"
+                          : "i=s32[12,1] iota(), iota_dimension=0\n c=s32[] "
+                            "constant(4)\n b=s32[12,1] broadcast(c), "
+                            "dimensions={}\n idx=s32[12,1] divide(i,b)";
+    const std::string dtype = variant == 2 ? "f16" : "f32";
+    auto module = ParseTestHlo(
+        "HloModule fallback\nENTRY main {\n x=" + dtype +
+        "[3,5] parameter(0)\n" + idx + "\n ROOT g=" + dtype +
+        "[12,1,5] gather(x,idx), offset_dims={1,2}, collapsed_slice_dims={}, "
+        "start_index_map={0}, index_vector_dim=1, slice_sizes={1,5}\n}");
+    ASSERT_TRUE(module.ok());
+    AlgebraicSimplifierOptions options;
+    options.set_is_layout_sensitive(variant == 3);
+    se::GpuComputeCapability cc =
+        variant == 4
+            ? se::GpuComputeCapability{se::CudaComputeCapability::Ampere()}
+            : se::GpuComputeCapability{se::RocmComputeCapability{
+                  variant == 5 ? "gfx90a" : "gfx936"}};
+    auto changed = gpu::GpuAlgebraicSimplifier(options, cc).Run(module->get());
+    ASSERT_TRUE(changed.ok());
+    ASSERT_TRUE((*module)->entry_computation()->root_instruction()->opcode() ==
+                HloOpcode::kGather);
+    ASSERT_TRUE(HloVerifier(false, false).Run(module->get()).ok());
+    ++count;
+  }
+  for (int repeats : {3, 17}) {
+    const std::string n = std::to_string(3 * repeats);
+    auto module = ParseTestHlo(
+        "HloModule non_power_of_two\nENTRY main {\n x=f32[3,5] parameter(0)\n "
+        "i=s32[" +
+        n + ",1] iota(), iota_dimension=0\n c=s32[] constant(" +
+        std::to_string(repeats) + ")\n b=s32[" + n +
+        ",1] broadcast(c), dimensions={}\n idx=s32[" + n +
+        ",1] divide(i,b)\n ROOT g=f32[" + n +
+        ",1,5] gather(x,idx), offset_dims={1,2}, collapsed_slice_dims={}, "
+        "start_index_map={0}, index_vector_dim=1, slice_sizes={1,5}\n}");
+    ASSERT_TRUE(module.ok());
+    auto changed =
+        gpu::GpuAlgebraicSimplifier(
+            AlgebraicSimplifierOptions{},
+            se::GpuComputeCapability{se::RocmComputeCapability{"gfx936"}})
+            .Run(module->get());
+    ASSERT_TRUE(changed.ok());
+    ASSERT_TRUE((*module)->entry_computation()->root_instruction()->opcode() ==
+                HloOpcode::kGather);
+    ASSERT_TRUE(HloVerifier(false, false).Run(module->get()).ok());
+    ++count;
+  }
+  EXPECT_EQ(count, 28);
 }
 
 }  // namespace

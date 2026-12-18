@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2022 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -29,6 +33,7 @@ limitations under the License.
 #include "xla/hlo/testlib/test_helpers.h"
 #include "xla/service/gpu/model/hlo_op_profiles.h"
 #include "xla/service/hlo_cost_analysis.h"
+#include "xla/tsl/platform/status_matchers.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
 
@@ -353,6 +358,102 @@ ENTRY e {
   EXPECT_EQ(analysis_.IrSize(*root->fused_parameter(0)), 1);
   EXPECT_EQ(analysis_.IrSize(*root), 4);
 }
+
+namespace {
+
+TEST_F(GpuHloCostAnalysisTest, DegenerateBitcastsShareElementwiseInput) {
+  for (absl::string_view input_shape : {"[2,1,3]{2,1,0}",
+                                       "[1,2,1,3,1]{4,3,2,1,0}"}) {
+    auto hlo = absl::Substitute(R"(
+HloModule m
+f {
+  p0 = f32$0 parameter(0)
+  value = f32[2,3]{1,0} bitcast(p0)
+  bits = s32[2,3]{1,0} bitcast(p0)
+  zero = s32[] constant(0)
+  zeros = s32[2,3]{1,0} broadcast(zero), dimensions={}
+  predicate = pred[2,3]{1,0} compare(bits, zeros), direction=EQ
+  neg = f32[2,3]{1,0} negate(value)
+  ROOT result = f32[2,3]{1,0} select(predicate, neg, value)
+}
+ENTRY e {
+  p0 = f32$0 parameter(0)
+  ROOT fusion = f32[2,3]{1,0} fusion(p0), kind=kLoop, calls=f
+}
+)", input_shape);
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+    GpuHloCostAnalysis analysis(options_);
+    ASSERT_OK(module->entry_computation()->Accept(&analysis));
+    auto* fusion = module->entry_computation()->root_instruction();
+    EXPECT_EQ(analysis.operand_bytes_accessed(*fusion, 0), 24);
+    EXPECT_EQ(analysis.IrSize(*fusion->fused_parameter(0)), 1);
+  }
+}
+
+TEST_F(GpuHloCostAnalysisTest, InsertedUnitDimensionSharesElementwiseInput) {
+  absl::string_view hlo = R"(
+HloModule m
+f {
+  p0 = f32[2,3]{1,0} parameter(0)
+  view = f32[2,1,3]{2,1,0} bitcast(p0)
+  neg = f32[2,3]{1,0} negate(p0)
+  ROOT result = (f32[2,1,3]{2,1,0}, f32[2,3]{1,0}) tuple(view, neg)
+}
+ENTRY e {
+  p0 = f32[2,3]{1,0} parameter(0)
+  ROOT fusion = (f32[2,1,3]{2,1,0}, f32[2,3]{1,0}) fusion(p0), kind=kLoop, calls=f
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  ASSERT_OK(module->entry_computation()->Accept(&analysis_));
+  auto* fusion = module->entry_computation()->root_instruction();
+  EXPECT_EQ(analysis_.operand_bytes_accessed(*fusion, 0), 24);
+  EXPECT_EQ(analysis_.IrSize(*fusion->fused_parameter(0)), 1);
+}
+
+TEST_F(GpuHloCostAnalysisTest, NondegenerateBitcastKeepsDistinctInputUses) {
+  absl::string_view hlo = R"(
+HloModule m
+f {
+  p0 = f32[2,3]{1,0} parameter(0)
+  view = f32[3,2]{1,0} bitcast(p0)
+  neg = f32[2,3]{1,0} negate(p0)
+  ROOT result = (f32[3,2]{1,0}, f32[2,3]{1,0}) tuple(view, neg)
+}
+ENTRY e {
+  p0 = f32[2,3]{1,0} parameter(0)
+  ROOT fusion = (f32[3,2]{1,0}, f32[2,3]{1,0}) fusion(p0), kind=kLoop, calls=f
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  ASSERT_OK(module->entry_computation()->Accept(&analysis_));
+  auto* fusion = module->entry_computation()->root_instruction();
+  EXPECT_EQ(analysis_.operand_bytes_accessed(*fusion, 0), 48);
+  EXPECT_EQ(analysis_.IrSize(*fusion->fused_parameter(0)), 2);
+}
+
+TEST_F(GpuHloCostAnalysisTest, DegenerateBitcastWithLayoutChangeKeepsDistinctUses) {
+  absl::string_view hlo = R"(
+HloModule m
+f {
+  p0 = f32[2,2]{1,0} parameter(0)
+  view = f32[2,1,2]{0,2,1} bitcast(p0)
+  neg = f32[2,2]{1,0} negate(p0)
+  ROOT result = (f32[2,1,2]{0,2,1}, f32[2,2]{1,0}) tuple(view, neg)
+}
+ENTRY e {
+  p0 = f32[2,2]{1,0} parameter(0)
+  ROOT fusion = (f32[2,1,2]{0,2,1}, f32[2,2]{1,0}) fusion(p0), kind=kLoop, calls=f
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  ASSERT_OK(module->entry_computation()->Accept(&analysis_));
+  auto* fusion = module->entry_computation()->root_instruction();
+  EXPECT_EQ(analysis_.operand_bytes_accessed(*fusion, 0), 32);
+  EXPECT_EQ(analysis_.IrSize(*fusion->fused_parameter(0)), 2);
+}
+
+}  // namespace
 
 TEST_F(GpuHloCostAnalysisTest, MixedUsers) {
   absl::string_view hlo_string = R"(
