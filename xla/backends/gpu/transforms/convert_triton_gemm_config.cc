@@ -103,6 +103,85 @@ bool IsScaledDotWithTritonEnabled(const HloModuleConfig& module_config) {
   return debug_options.xla_gpu_experimental_scaled_dot_with_triton();
 }
 
+// Fuse repeated-row input producers only after backend and tiling selection so autotuning candidates stay unchanged.
+absl::StatusOr<bool> FuseSelectedRegularRowBroadcast(
+    HloFusionInstruction* fusion, HloInstruction* dot,
+    const TritonGemmConfig& config,
+    const se::GpuComputeCapability& gpu_version) {
+  const auto* rocm = gpu_version.rocm_compute_capability();
+  if (rocm == nullptr || !rocm->hcu_768_vgpr() ||
+      dot->opcode() != HloOpcode::kDot ||
+      dot->shape().element_type() != F32 || dot->shape().is_dynamic() ||
+      dot->shape().dimensions().size() != 2) {
+    return false;
+  }
+  const auto& dims = dot->dot_dimension_numbers();
+  if (!dims.lhs_batch_dimensions().empty() ||
+      !dims.rhs_batch_dimensions().empty() ||
+      dims.lhs_contracting_dimensions_size() != 1 ||
+      dims.lhs_contracting_dimensions(0) != 1 ||
+      dims.rhs_contracting_dimensions_size() != 1 ||
+      dims.rhs_contracting_dimensions(0) != 0) {
+    return false;
+  }
+  HloInstruction* lhs = dot->mutable_operand(0);
+  if (lhs->opcode() != HloOpcode::kParameter) return false;
+  HloInstruction* input = fusion->mutable_operand(lhs->parameter_number());
+  HloInstruction* rows = input;
+  HloFusionInstruction* producer = nullptr;
+  if (input->opcode() == HloOpcode::kFusion) {
+    producer = Cast<HloFusionInstruction>(input);
+    if (producer->fusion_kind() != HloInstruction::FusionKind::kLoop ||
+        producer->operand_count() != 1 ||
+        producer->called_computation()->instruction_count() != 3) {
+      return false;
+    }
+    rows = producer->called_computation()->root_instruction();
+  }
+  if (!HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kReshape>(rows) ||
+      rows->shape().is_dynamic() || rows->shape().element_type() != F32 ||
+      rows->shape().dimensions().size() != 2) {
+    return false;
+  }
+  HloInstruction* broadcast = rows->mutable_operand(0);
+  const bool wrapped_broadcast = broadcast->opcode() == HloOpcode::kFusion;
+  if (wrapped_broadcast) {
+    producer = Cast<HloFusionInstruction>(broadcast);
+    if (producer->fusion_kind() != HloInstruction::FusionKind::kLoop ||
+        producer->operand_count() != 1 ||
+        producer->called_computation()->instruction_count() != 2) {
+      return false;
+    }
+    broadcast = producer->called_computation()->root_instruction();
+  }
+  if (broadcast->opcode() != HloOpcode::kBroadcast ||
+      broadcast->shape().is_dynamic() ||
+      broadcast->shape().dimensions().size() != 3 ||
+      broadcast->dimensions().size() != 2 ||
+      broadcast->dimensions(0) != 0 || broadcast->dimensions(1) != 2 ||
+      broadcast->operand(0)->shape().dimensions().size() != 2 ||
+      (producer != nullptr &&
+       broadcast->operand(0)->opcode() != HloOpcode::kParameter)) {
+    return false;
+  }
+  const int64_t repeats = broadcast->shape().dimensions(1);
+  if (repeats <= 1 || (repeats & (repeats - 1)) != 0 ||
+      config.block_m % repeats != 0 ||
+      rows->shape().dimensions(0) !=
+          broadcast->shape().dimensions(0) * repeats ||
+      rows->shape().dimensions(1) != broadcast->shape().dimensions(2)) {
+    return false;
+  }
+  if (producer != nullptr) {
+    if (wrapped_broadcast) fusion->FuseInstruction(rows);
+    fusion->MergeFusionInstruction(producer);
+  } else {
+    fusion->FuseInstruction(rows);
+    fusion->FuseInstruction(broadcast);
+  }
+  return true;
+}
+
 class ConvertTritonGemmConfigVisitor : public DfsHloRewriteVisitor {
  public:
   explicit ConvertTritonGemmConfigVisitor(
@@ -139,6 +218,9 @@ class ConvertTritonGemmConfigVisitor : public DfsHloRewriteVisitor {
       VLOG(2) << "Skipping fusion as it has no dot instruction";
       return absl::OkStatus();
     }
+
+    ABSL_RETURN_IF_ERROR(FuseSelectedRegularRowBroadcast(
+        fusion, dot, config, device_description_.gpu_compute_capability()).status());
 
     // Annotate the dot with the contraction tile size.
     ABSL_ASSIGN_OR_RETURN(xla::xtile::Tile tile_sizes,
@@ -183,6 +265,23 @@ class ConvertTritonGemmConfigVisitor : public DfsHloRewriteVisitor {
 };
 
 }  // namespace
+
+absl::StatusOr<bool> FuseRegularRowsInSelectedTritonGemm(
+    HloInstruction* instruction, const se::GpuComputeCapability& gpu_version) {
+  if (instruction->opcode() != HloOpcode::kFusion) return false;
+  auto* fusion = Cast<HloFusionInstruction>(instruction);
+  ABSL_ASSIGN_OR_RETURN(auto backend, fusion->backend_config<GpuBackendConfig>());
+  if (backend.fusion_backend_config().kind() != kTritonGemmFusionKind ||
+      !backend.fusion_backend_config().has_triton_gemm_config()) {
+    return false;
+  }
+  HloInstruction* dot = hlo_query::GetFirstInstructionWithOpcode(
+      *fusion->called_computation(), HloOpcode::kDot);
+  if (dot == nullptr) return false;
+  ABSL_ASSIGN_OR_RETURN(TritonGemmConfig config, GetTritonGemmConfig(*fusion));
+  return FuseSelectedRegularRowBroadcast(fusion, dot, config, gpu_version);
+}
+
 
 absl::StatusOr<bool> ConvertTritonGemmConfig::RunImpl(
     HloModule* module,

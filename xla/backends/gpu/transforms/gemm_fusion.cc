@@ -2091,6 +2091,12 @@ bool HasRegularRowBroadcast(const HloDotInstruction& dot,
       dims.rhs_contracting_dimensions(0) != 0) {
     return false;
   }
+  // Keep DEFAULT backend autotuning: repeated rows are fused after selecting Triton so library GEMM precision mode cannot change.
+  const auto& precision = dot.precision_config();
+  if (precision.algorithm() == PrecisionConfig::ALG_UNSET ||
+      precision.algorithm() == PrecisionConfig::ALG_DOT_F32_F32_F32) {
+    return false;
+  }
   const HloInstruction* lhs = dot.operand(0);
   if (lhs->shape().element_type() != F32 ||
       dot.operand(1)->shape().element_type() != F32 ||

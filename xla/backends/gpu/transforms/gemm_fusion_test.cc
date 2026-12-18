@@ -2769,7 +2769,7 @@ ENTRY e {
               GmockMatch(m::Fusion(m::Concatenate(), m::Parameter())));
 }
 
-TEST(GpuRegularGatherRegression, RegularRowBroadcastUsesTileableFusion) {
+TEST(GpuRegularGatherRegression, ExplicitRowBroadcastUsesTileableFusion) {
   auto ParseTestHlo = [](std::string text,
                          const HloModuleConfig& config = HloModuleConfig{}) {
     std::istringstream lines(text);
@@ -2798,7 +2798,8 @@ TEST(GpuRegularGatherRegression, RegularRowBroadcastUsesTileableFusion) {
               "[64,4,128]{2,1,0} broadcast(x), dimensions={0,2}\n r=" + d +
               "[256,128]{1,0} bitcast(b)\n ROOT dot=" + d +
               "[256,128]{1,0} dot(r,w), lhs_contracting_dims={1}, "
-              "rhs_contracting_dims={0}\n}",
+              "rhs_contracting_dims={0}" +
+              (d == "f32" ? ", algorithm=dot_tf32_tf32_f32" : "") + "\n}",
           config);
       ASSERT_TRUE(module.ok());
       auto cc =
@@ -2889,6 +2890,50 @@ ENTRY e {
       module->entry_computation()->root_instruction(),
       GmockMatch(m::Tuple(m::Dot(m::Bitcast(m::Multiply()), m::Parameter()),
                           m::Dot(m::Bitcast(m::Multiply()), m::Parameter()))));
+}
+
+TEST(GpuRegularGatherRegression, AutomaticFusionRetainsIeeeGemmRoute) {
+  const std::vector<std::pair<std::string, bool>> cases = {
+      {"", false},
+      {", operand_precision={default,default}", false},
+      {", operand_precision={high,high}", false},
+      {", operand_precision={highest,default}", false},
+      {", operand_precision={default,highest}", false},
+      {", algorithm=dot_f32_f32_f32", false},
+      {", algorithm=dot_tf32_tf32_f32", true}};
+  for (const auto& [precision, expected] : cases) {
+    HloModuleConfig config;
+    auto options = GetDebugOptionsFromFlags();
+    options.set_xla_gpu_experimental_gemm_fusion_v2(false);
+    options.set_xla_gpu_gemm_rewrite_size_threshold(0);
+    options.set_xla_gpu_triton_gemm_any(true);
+    config.set_debug_options(options);
+    auto module = ParseAndReturnUnverifiedModule(
+        "HloModule precision_gate\nENTRY main {\n"
+        " x = f32[64,128]{1,0} parameter(0)\n"
+        " w = f32[128,128]{1,0} parameter(1)\n"
+        " b = f32[64,4,128]{2,1,0} broadcast(x), dimensions={0,2}\n"
+        " r = f32[256,128]{1,0} bitcast(b)\n"
+        " ROOT dot = f32[256,128]{1,0} dot(r,w), "
+        "lhs_contracting_dims={1}, rhs_contracting_dims={0}" +
+            precision + "\n}\n",
+        config);
+    ASSERT_TRUE(module.ok()) << module.status();
+    auto changed = GemmFusion(se::GpuComputeCapability{
+                                  se::RocmComputeCapability{"gfx936"}})
+                       .Run(module->get());
+    ASSERT_TRUE(changed.ok()) << changed.status();
+    ASSERT_TRUE(HloVerifier(true, false).Run(module->get()).ok());
+    bool fused_broadcast = false;
+    for (const auto* computation : (*module)->computations()) {
+      if (!computation->IsFusionComputation()) continue;
+      for (const auto* op : computation->instructions()) {
+        fused_broadcast |= op->opcode() == HloOpcode::kBroadcast &&
+                           op->operand(0)->shape().dimensions().size() == 2;
+      }
+    }
+    EXPECT_EQ(fused_broadcast, expected) << precision;
+  }
 }
 
 }  // namespace

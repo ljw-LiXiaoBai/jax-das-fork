@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -27,6 +31,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/autotuner/autotuner.h"
 #include "xla/backends/autotuner/codegen_backend.h"
@@ -38,6 +43,7 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/pjrt/distributed/key_value_store_interface.h"
 #include "xla/service/compiler.h"
+#include "xla/service/decision.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/device_description.h"
@@ -71,6 +77,24 @@ ProfileOptions GetProfileOptions(const DebugOptions& debug_options,
 InstructionFilterFn GetShouldAssignConfigToInstructionFn(
     const DebugOptions& debug_options,
     const se::GpuComputeCapability& gpu_version);
+
+// Reuse a dense F32 GEMM result across repeated rows after backend selection, returning the original on mismatch.
+absl::StatusOr<HloInstruction*> DeduplicateRegularRowGemm(
+    HloInstruction* instruction);
+
+// Verify identical parameter and result shapes before returning an allowed cost decision.
+using RegularRowGemmEvaluator =
+    std::function<absl::StatusOr<Decision>(const HloModule&, const HloModule&)>;
+Decision RegularRowGemmMeasuredBenefit(absl::Span<const double> original_ns,
+                                       absl::Span<const double> candidate_ns);
+Decision RegularRowGemmMeasurementAgreement(double original_ns,
+                                            double candidate_ns,
+                                            double captured_original_ns,
+                                            double captured_candidate_ns);
+absl::StatusOr<bool> SelectRegularRowGemm(
+    HloInstruction* instruction,
+    const std::function<absl::Status(HloInstruction*)>& tune_candidate,
+    const RegularRowGemmEvaluator& evaluate);
 
 // HloModulePass that assigns backend configurations.
 class ConfigAssignerPass : public HloModulePass {
@@ -123,22 +147,34 @@ class ConfigAssignerPass : public HloModulePass {
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
  private:
-  explicit ConfigAssignerPass(const DebugOptions& debug_options,
-                              std::unique_ptr<ConfigAssigner> config_assigner,
-                              InstructionFilterFn should_assign_config_to,
-                              MultiProcessKeyValueStore key_value_store,
-                              bool enable_sharding)
+  explicit ConfigAssignerPass(
+      const DebugOptions& debug_options,
+      std::unique_ptr<ConfigAssigner> config_assigner,
+      InstructionFilterFn should_assign_config_to,
+      MultiProcessKeyValueStore key_value_store, bool enable_sharding,
+      std::unique_ptr<ConfigAssigner> row_fusion_assigner,
+      std::unique_ptr<ConfigAssigner> library_check_assigner,
+      se::GpuComputeCapability gpu_version,
+      RegularRowGemmEvaluator row_gemm_evaluator)
       : debug_options_(debug_options),
         config_assigner_(std::move(config_assigner)),
         should_assign_config_to_(std::move(should_assign_config_to)),
         key_value_store_(std::move(key_value_store)),
-        enable_sharding_(enable_sharding) {}
+        enable_sharding_(enable_sharding),
+        row_fusion_assigner_(std::move(row_fusion_assigner)),
+        library_check_assigner_(std::move(library_check_assigner)),
+        gpu_version_(gpu_version),
+        row_gemm_evaluator_(std::move(row_gemm_evaluator)) {}
 
   DebugOptions debug_options_;
   std::unique_ptr<ConfigAssigner> config_assigner_;
   InstructionFilterFn should_assign_config_to_;
   MultiProcessKeyValueStore key_value_store_;
   bool enable_sharding_ = false;
+  std::unique_ptr<ConfigAssigner> row_fusion_assigner_;
+  std::unique_ptr<ConfigAssigner> library_check_assigner_;
+  se::GpuComputeCapability gpu_version_;
+  RegularRowGemmEvaluator row_gemm_evaluator_;
 };
 
 

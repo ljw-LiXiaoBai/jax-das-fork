@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -28,6 +32,10 @@ limitations under the License.
 #include "xla/stream_executor/device_description.h"
 
 namespace xla::gpu {
+
+// Fuse regular repeated-row inputs after Triton backend selection and report whether tiling must be retuned.
+absl::StatusOr<bool> FuseRegularRowsInSelectedTritonGemm(
+    HloInstruction* instruction, const se::GpuComputeCapability& gpu_version);
 
 // Annotates instructions inside the triton_gemm fusions with the tiling
 // parameters from its backend config.

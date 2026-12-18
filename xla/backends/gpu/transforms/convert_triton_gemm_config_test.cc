@@ -20,6 +20,9 @@ limitations under the License.
 #include "xla/backends/gpu/transforms/convert_triton_gemm_config.h"
 
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -97,6 +100,117 @@ ENTRY entry {
   EXPECT_EQ(
       config.fusion_backend_config().block_level_fusion_config().group_size(),
       4);
+}
+
+TEST_P(ConvertTritonGemmConfigTest,
+       FoldsRepeatedRowsOnlyAfterTritonSelection) {
+  for (const char* arch : {"gfx936", "gfx938", "gfx90a", "cuda"}) {
+    for (const char* type : {"f32", "f16", "bf16"}) {
+      for (int repeats : {2, 3, 4, 16, 64}) {
+        for (int producer_kind : {0, 1, 2, 3}) {
+          std::string text = R"(
+HloModule selected
+wrapped {
+  x = $D[65,129]{1,0} parameter(0)
+  ROOT b = $D[65,$G,129]{2,1,0} broadcast(x), dimensions={0,2}
+}
+rows {
+  x = $D[65,129]{1,0} parameter(0)
+  b = $D[65,$G,129]{2,1,0} broadcast(x), dimensions={0,2}
+  ROOT r = $D[$M,129]{1,0} bitcast(b)
+}
+gemm {
+  x = $D[$M,129]{1,0} parameter(0)
+  w = $D[129,97]{1,0} parameter(1)
+  ROOT d = $D[$M,97]{1,0} dot(x,w), lhs_contracting_dims={1}, rhs_contracting_dims={0}, operand_precision={default,default}
+}
+ENTRY main {
+  $INPUT
+  w = $D[129,97]{1,0} parameter(1)
+  ROOT result = $D[$M,97]{1,0} fusion(r,w), kind=kCustom, calls=gemm,
+    backend_config={"fusion_backend_config":{"kind":"__triton_gemm",
+      "triton_gemm_config":{"block_m":"32","block_n":"32","block_k":"32",
+      "num_stages":"1","num_warps":"4","num_ctas":"1","group_size":"4"}}}
+}
+)";
+          const std::string input =
+              producer_kind == 0
+                  ? "x = $D[65,129]{1,0} parameter(0)\n"
+                    "b = $D[65,$G,129]{2,1,0} broadcast(x), dimensions={0,2}\n"
+                    "r = $D[$M,129]{1,0} bitcast(b)"
+              : producer_kind == 1
+                  ? "x = $D[65,129]{1,0} parameter(0)\n"
+                    "r = $D[$M,129]{1,0} fusion(x), kind=kLoop, calls=rows"
+              : producer_kind == 3
+                  ? "x = $D[65,129]{1,0} parameter(0)\n"
+                    "b = $D[65,$G,129]{2,1,0} fusion(x), kind=kLoop, calls=wrapped\n"
+                    "r = $D[$M,129]{1,0} bitcast(b)"
+                  : "r = $D[$M,129]{1,0} parameter(0)";
+          for (const auto& [key, value] :
+               std::vector<std::pair<std::string, std::string>>{
+                   {"$INPUT", input}, {"$D", type},
+                   {"$M", std::to_string(65 * repeats)},
+                   {"$G", std::to_string(repeats)}}) {
+            size_t position = 0;
+            while ((position = text.find(key, position)) != std::string::npos) {
+              text.replace(position, key.size(), value);
+              position += value.size();
+            }
+          }
+          ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(text));
+          const se::GpuComputeCapability capability =
+              std::string(arch) == "cuda"
+                  ? se::GpuComputeCapability{se::CudaComputeCapability::Ampere()}
+                  : se::GpuComputeCapability{se::RocmComputeCapability{arch}};
+          const bool should_fold =
+              (std::string(arch) == "gfx936" || std::string(arch) == "gfx938") &&
+              std::string(type) == "f32" && repeats != 3 && repeats <= 32 &&
+              producer_kind != 2;
+          HloInstruction* selected =
+              module->entry_computation()->root_instruction();
+          EXPECT_THAT(FuseRegularRowsInSelectedTritonGemm(selected, capability),
+                      IsOkAndHolds(should_fold));
+          EXPECT_THAT(FuseRegularRowsInSelectedTritonGemm(selected, capability),
+                      IsOkAndHolds(false));
+          EXPECT_OK(verifier().Run(module.get()).status());
+          const auto device = TestGpuDeviceInfo::RTXA6000DeviceInfo(capability);
+          auto changed = ConvertTritonGemmConfig(device, &mlir_context_)
+                             .Run(module.get());
+          ASSERT_TRUE(changed.ok());
+          EXPECT_TRUE(*changed);
+          ASSERT_TRUE(verifier().Run(module.get()).ok());
+          const HloInstruction* result =
+              module->entry_computation()->root_instruction();
+          bool folded = false;
+          for (const HloInstruction* instruction :
+               result->fused_instructions_computation()->instructions()) {
+            folded |= instruction->opcode() == HloOpcode::kBroadcast;
+            if (instruction->opcode() == HloOpcode::kDot) {
+              EXPECT_EQ(instruction->precision_config().operand_precision(0),
+                        PrecisionConfig::DEFAULT);
+              EXPECT_EQ(instruction->precision_config().operand_precision(1),
+                        PrecisionConfig::DEFAULT);
+            }
+          }
+          const bool expected =
+              (std::string(arch) == "gfx936" || std::string(arch) == "gfx938") &&
+              std::string(type) == "f32" && repeats != 3 && repeats <= 32 &&
+              producer_kind != 2;
+          EXPECT_EQ(folded, expected);
+          ASSERT_OK_AND_ASSIGN(auto backend,
+                               result->backend_config<GpuBackendConfig>());
+          const auto& block =
+              backend.fusion_backend_config().block_level_fusion_config();
+          EXPECT_EQ(block.group_size(), 4);
+          EXPECT_EQ(block.num_warps(), 4);
+          EXPECT_EQ(block.num_stages(), 1);
+          EXPECT_EQ(block.output_tiles(0).sizes(0), 32);
+          EXPECT_EQ(block.output_tiles(0).sizes(1), 32);
+        }
+      }
+    }
+  }
+
 }
 
 TEST_P(ConvertTritonGemmConfigTest, BasicDot) {
