@@ -47,6 +47,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/bit.h"
 #include "llvm/Support/MathExtras.h"
 #include "xla/backends/gpu/codegen/triton/fusion.h"
 #include "xla/codegen/tiling/experimental/tiled_hlo.h"
@@ -113,22 +114,65 @@ int64_t GetPaddedTileSize(absl::Span<int64_t const> tile_sizes) {
 }
 
 // Defined below, next to the other launch heuristics; needed here to compute how many threads this tile will be spread over.
-int64_t GetNumWarps(int64_t largest_live_tile_size);
+int64_t GetNumWarps(int64_t tile_size, int64_t innermost_padded_dim,
+                     const se::DeviceDescription& device_info);
+
+bool UsesHcuRegisterBudget(const se::DeviceDescription& device_info) {
+  const auto* rocm =
+      device_info.gpu_compute_capability().rocm_compute_capability();
+  return rocm != nullptr && rocm->is_hcu_gfx9();
+}
+
+// Triton requires a power-of-two number of warps per workgroup.
+int64_t MaxWarpsPerBlock(const se::DeviceDescription& device_info) {
+  const int64_t warps = device_info.threads_per_block_limit() /
+                        device_info.threads_per_warp();
+  return llvm::bit_floor(static_cast<uint64_t>(warps));
+}
 
 // Checks if the tile is too large to fit in registers and would result in
 // spilling.
 //
 // Spilling almost always causes significant performance regressions, so this
 // heuristic tries to be safe and increase recall at the cost of precision.
-bool DoesTileFitInRegisters(int64_t tile_size,
-                            const se::DeviceDescription& device_info) {
-  // This is a conservative estimate to make sure that we don't get a tile that is too big and results in register spills.
-  constexpr int64_t kMaxTileElementsPerThread = 16;
+bool DoesTileFitInRegisters(int64_t tile_size, int64_t innermost_padded_dim,
+                            const se::DeviceDescription& device_info,
+                            bool allow_hcu_budget = true) {
+  if (!allow_hcu_budget || !UsesHcuRegisterBudget(device_info)) {
+    constexpr double kFractionOfRegistersAvailableToStoreTile = 0.4;
+    return tile_size <= kFractionOfRegistersAvailableToStoreTile *
+                            device_info.registers_per_block_limit();
+  }
 
+  constexpr int64_t kMaxTileElementsPerThread = 16;
+  // Keep 8-warp single-row tiles (<=32768) and multi-row 8192 tiles in registers without collapsing multi-row reductions into 1-D layouts.
+  int64_t max_elements_per_thread = kMaxTileElementsPerThread;
+  if (tile_size == innermost_padded_dim && innermost_padded_dim <= 32768) {
+    max_elements_per_thread = 64;
+  } else if (innermost_padded_dim == 8192 && tile_size > innermost_padded_dim) {
+    max_elements_per_thread = 32;
+  }
   const int64_t threads_per_block =
-      GetNumWarps(tile_size) * device_info.threads_per_warp();
-  return CeilOfRatio(tile_size, threads_per_block) <=
-         kMaxTileElementsPerThread;
+      GetNumWarps(tile_size, innermost_padded_dim, device_info) *
+      device_info.threads_per_warp();
+  return threads_per_block > 0 &&
+         CeilOfRatio(tile_size, threads_per_block) <= max_elements_per_thread;
+}
+
+bool IsPureReductionFusion(const HloFusionAdaptor& fusion_adaptor) {
+  auto roots = fusion_adaptor.GetRoots();
+  if (roots.size() != 1) {
+    return false;
+  }
+  const HloInstruction* root = &roots.front().instruction();
+  if (root->opcode() == HloOpcode::kConvert) {
+    root = root->operand(0);
+  }
+  return root->opcode() == HloOpcode::kReduce;
+}
+
+int64_t GetInnermostPaddedTileDim(absl::Span<const int64_t> tile_sizes) {
+  return tile_sizes.empty() ? 1 : llvm::PowerOf2Ceil(tile_sizes.back());
 }
 
 // Calculates the number of blocks that access a specific region within a tiled
@@ -209,10 +253,12 @@ bool DoesComputationFitInRegisters(
     const HloFusionAdaptor& fusion_adaptor,
     const TiledHloComputationType& tiled_hlo_computation,
     const se::DeviceDescription& device_info) {
+  const bool allow_hcu_budget = !IsPureReductionFusion(fusion_adaptor);
   // Check that output tiles fit in registers.
   for (const auto* root : tiled_hlo_computation.roots()) {
     if (!DoesTileFitInRegisters(GetPaddedTileSize(root->tile_sizes()),
-                                device_info)) {
+                                GetInnermostPaddedTileDim(root->tile_sizes()),
+                                device_info, allow_hcu_budget)) {
       return false;
     }
   }
@@ -230,8 +276,10 @@ bool DoesComputationFitInRegisters(
         // Iota is not an operand, but usually needs to be materialized in
         // registers.
         if ((is_operand || tiled_hlo->hlo()->opcode() == HloOpcode::kIota) &&
-            !DoesTileFitInRegisters(GetPaddedTileSize(tiled_hlo->tile_sizes()),
-                                    device_info)) {
+            !DoesTileFitInRegisters(
+                GetPaddedTileSize(tiled_hlo->tile_sizes()),
+                GetInnermostPaddedTileDim(tiled_hlo->tile_sizes()),
+                device_info, allow_hcu_budget)) {
           fits = false;
         }
       });
@@ -244,8 +292,10 @@ bool DoesTilingFitInRegisters(const HloFusionAdaptor& fusion_adaptor,
                               const experimental::TilingSpace& tiling_space,
                               absl::Span<const int64_t> padded_tile_sizes,
                               const se::DeviceDescription& device_info) {
+  const bool allow_hcu_budget = !IsPureReductionFusion(fusion_adaptor);
   for (const HloInstructionAdaptor& root : fusion_adaptor.GetRoots()) {
     int64_t root_tile_size = 1;
+    int64_t innermost_tile_dim = 1;
     for (auto [index, dim] : llvm::enumerate(
              experimental::GetFirstShape(&root.instruction()).dimensions())) {
       int64_t dim_id =
@@ -256,8 +306,10 @@ bool DoesTilingFitInRegisters(const HloFusionAdaptor& fusion_adaptor,
         return false;
       }
       root_tile_size *= tile_size;
+      innermost_tile_dim = tile_size;
     }
-    if (!DoesTileFitInRegisters(root_tile_size, device_info)) {
+    if (!DoesTileFitInRegisters(root_tile_size, innermost_tile_dim,
+                                device_info, allow_hcu_budget)) {
       return false;
     }
   }
@@ -294,17 +346,14 @@ bool DoesTilingFitInRegisters(const HloFusionAdaptor& fusion_adaptor,
 // These values and thresholds were empirically determined in November 2024 and
 // may change in the future.
 // TODO(b/332714755): Make it smarter.
-int64_t GetNumWarps(int64_t largest_live_tile_size) {
-  if (largest_live_tile_size <= 256) {
-    return 1;
-  }
-  if (largest_live_tile_size <= 1024) {
-    return 2;
-  }
-  if (largest_live_tile_size <= 4096) {
-    return 4;
-  }
-  return 8;
+int64_t GetNumWarps(int64_t tile_size, int64_t innermost_padded_dim,
+                     const se::DeviceDescription& device_info) {
+  const int64_t max_warps = MaxWarpsPerBlock(device_info);
+  if (tile_size <= 256) return std::min<int64_t>(1, max_warps);
+  if (tile_size <= 1024) return std::min<int64_t>(2, max_warps);
+  if (tile_size <= 4096) return std::min<int64_t>(4, max_warps);
+
+  return std::min<int64_t>(8, max_warps);
 }
 
 template <typename TiledHloInstructionType>
@@ -526,18 +575,20 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
 
 template <typename TiledHloComputationType>
 int64_t EstimateNumWarpsImpl(
-    const TiledHloComputationType& tiled_hlo_computation) {
-  // Decide on the number of warps to use based on the largest live tile size
-  // at any given point within the computation.
-  int64_t largest_live_tile_size = 1;
+    const TiledHloComputationType& tiled_hlo_computation,
+    const se::DeviceDescription& device_info) {
+  int64_t num_warps = 0;
   ForEachInstructionInTiledHloComputation(
       tiled_hlo_computation, /*num_blocks_at_root=*/1,
       [&](const typename TiledHloComputationType::InstructionType* tiled_hlo,
           int64_t unused_num_blocks_cur_hlo) {
-        largest_live_tile_size = std::max(
-            largest_live_tile_size, GetPaddedTileSize(tiled_hlo->tile_sizes()));
+        const auto& tile_sizes = tiled_hlo->tile_sizes();
+        num_warps = std::max(
+            num_warps, GetNumWarps(GetPaddedTileSize(tile_sizes),
+                                  GetInnermostPaddedTileDim(tile_sizes),
+                                  device_info));
       });
-  return GetNumWarps(largest_live_tile_size);
+  return num_warps;
 }
 
 template <typename TiledHloComputationType>
@@ -557,7 +608,10 @@ absl::StatusOr<std::optional<TiledRunTimeData>> EstimateTiledRunTimeDataImpl(
                                                           tile_sizes.end());
   }
   block_level_parameters.num_warps =
-      EstimateNumWarpsImpl(tiled_hlo_computation);
+      EstimateNumWarpsImpl(tiled_hlo_computation, device_info);
+  if (block_level_parameters.num_warps == 0) {
+    return std::nullopt;
+  }
 
   ABSL_ASSIGN_OR_RETURN(
       EstimateRunTimeData estimate_run_time_data,
@@ -776,14 +830,16 @@ GpuPerformanceModelWithIndexingAnalysis::EstimateRunTimeForTriton(
 
 /*static*/
 int64_t GpuPerformanceModelWithIndexingAnalysis::EstimateNumWarps(
-    const TiledHloComputation& tiled_hlo_computation) {
-  return EstimateNumWarpsImpl(tiled_hlo_computation);
+    const TiledHloComputation& tiled_hlo_computation,
+    const se::DeviceDescription& device_info) {
+  return EstimateNumWarpsImpl(tiled_hlo_computation, device_info);
 }
 
 /*static*/
 int64_t GpuPerformanceModelWithIndexingAnalysis::EstimateNumWarps(
-    const experimental::TiledHloComputation& tiled_hlo_computation) {
-  return EstimateNumWarpsImpl(tiled_hlo_computation);
+    const experimental::TiledHloComputation& tiled_hlo_computation,
+    const se::DeviceDescription& device_info) {
+  return EstimateNumWarpsImpl(tiled_hlo_computation, device_info);
 }
 
 absl::StatusOr<TopKTiledRunTimeDataOrError>

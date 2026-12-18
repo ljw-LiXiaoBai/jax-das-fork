@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -509,6 +513,38 @@ ENTRY entry_computation {
 }
 
 TEST_P(GpuIndexingPerformanceModelTest,
+       LimitsTritonWarpsToDeviceWorkgroupSize) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule workgroup_limit
+
+fused_computation {
+  p = f32[8192] parameter(0)
+  ROOT negate = f32[8192] negate(p)
+}
+
+ENTRY main {
+  p = f32[8192] parameter(0)
+  ROOT fusion = f32[8192] fusion(p), kind=kCustom, calls=fused_computation
+}
+)"));
+  device_info_.set_threads_per_warp(64);
+  device_info_.set_threads_per_block_limit(320);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
+      module->entry_computation()->root_instruction());
+
+  ASSERT_OK_AND_ASSIGN(
+      auto result, indexing_cost_model_.TryFindTopKBestTilingsForFusion(
+                       *fusion_adaptor, /*top_k=*/32));
+  using Candidates = absl::InlinedVector<TiledRunTimeData, 4>;
+  ASSERT_TRUE(std::holds_alternative<Candidates>(result));
+  const Candidates& candidates = std::get<Candidates>(result);
+  ASSERT_FALSE(candidates.empty());
+  for (const TiledRunTimeData& candidate : candidates) {
+    EXPECT_LE(candidate.block_level_parameters.num_warps, 4);
+  }
+}
+
+TEST_P(GpuIndexingPerformanceModelTest,
        TryFindTopKBestTilingsForFusion_DumpsToFile) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
 HloModule m
@@ -1010,7 +1046,7 @@ ENTRY main {
                                                 std::move(tiling_space)));
 
     num_warps = GpuPerformanceModelWithIndexingAnalysis::EstimateNumWarps(
-        tiled_hlo_computation);
+        tiled_hlo_computation, device_info_);
   } else {
     SymbolicTileAnalysisOrError analysis_or_error =
         SymbolicTileAnalysis::AnalyzeFusion(
@@ -1026,7 +1062,7 @@ ENTRY main {
                 Tiling({{fusion_root, FlatTiling(output_tile_sizes)}})));
 
     num_warps = GpuPerformanceModelWithIndexingAnalysis::EstimateNumWarps(
-        tiled_hlo_computation);
+        tiled_hlo_computation, device_info_);
   }
 
   // Tile size is 9 * 9 * 9 = 729 that corresponds to 2 warps. But we estimate
@@ -1084,7 +1120,7 @@ ENTRY main {
                                                 std::move(tiling_space)));
 
     num_warps = GpuPerformanceModelWithIndexingAnalysis::EstimateNumWarps(
-        tiled_hlo_computation);
+        tiled_hlo_computation, device_info_);
 
   } else {
     SymbolicTileAnalysisOrError analysis_or_error =
@@ -1100,7 +1136,7 @@ ENTRY main {
             .ComputeTiledComputation(Tiling({{fusion_root, FlatTiling({1})}})));
 
     num_warps = GpuPerformanceModelWithIndexingAnalysis::EstimateNumWarps(
-        tiled_hlo_computation);
+        tiled_hlo_computation, device_info_);
   }
 
   // The largest tile size is 1 * 4096, for which our implementation recommends

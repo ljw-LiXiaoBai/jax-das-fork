@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -88,11 +92,13 @@ class GpuPerformanceModelWithIndexingAnalysis : public GpuPerformanceModelBase {
 
   // Returns the number of warps for the given tiled HLO computation.
   static int64_t EstimateNumWarps(
-      const TiledHloComputation& tiled_hlo_computation);
+      const TiledHloComputation& tiled_hlo_computation,
+      const se::DeviceDescription& device_info);
 
   // Returns the number of warps for the given tiled HLO computation.
   static int64_t EstimateNumWarps(
-      const experimental::TiledHloComputation& tiled_hlo_computation);
+      const experimental::TiledHloComputation& tiled_hlo_computation,
+      const se::DeviceDescription& device_info);
 
   absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputation(
       const HloFusionAdaptor& fusion_adaptor,
