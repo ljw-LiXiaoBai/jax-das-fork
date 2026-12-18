@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -54,6 +58,7 @@ limitations under the License.
 #include "xla/service/maybe_owning_device_address.h"
 #include "xla/service/service_executable_run_options.h"
 #include "xla/service/shaped_buffer.h"
+#include "xla/service/stream_pool.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_address.h"
@@ -353,7 +358,30 @@ absl::StatusOr<ExecutionOutput> GpuProfiler::Execute(
   run_options.set_allocator(allocator);
   run_options.set_gpu_executable_run_options(&gpu_opts);
   run_options.set_execution_profile(profile);
-  ServiceExecutableRunOptions service_run_options(run_options);
+  // Command-buffer profiling uses a traced stream; normal kernel autotuning keeps existing stream behavior.
+  ServiceExecutableRunOptions::StreamBorrower borrower;
+  if (executable->has_module() &&
+      executable->module()
+          .config()
+          .debug_options()
+          .xla_enable_command_buffers_during_profiling()) {
+    borrower = [this](int ordinal, int count, se::StreamPriority priority)
+        -> absl::StatusOr<std::vector<StreamPool::Ptr>> {
+      if (ordinal != stream_executor_->device_ordinal()) {
+        return absl::InvalidArgumentError(
+            "Unexpected profiling device ordinal");
+      }
+      std::vector<StreamPool::Ptr> streams;
+      for (int i = 0; i < count; ++i) {
+        ABSL_ASSIGN_OR_RETURN(auto stream,
+                              trace_stream_pool_.BorrowStream(priority));
+        streams.push_back(std::move(stream));
+      }
+      return streams;
+    };
+  }
+  ServiceExecutableRunOptions service_run_options(run_options,
+                                                  std::move(borrower));
   return executable->ExecuteAsyncOnStreamWrapper(&service_run_options,
                                                  std::move(inputs));
 }

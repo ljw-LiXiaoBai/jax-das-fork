@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -26,6 +30,7 @@ limitations under the License.
 #include "xla/service/executable.h"
 #include "xla/service/gpu/autotuning/redzone_buffers.h"
 #include "xla/service/shaped_buffer.h"
+#include "xla/service/stream_pool.h"
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/xla_data.pb.h"
@@ -70,7 +75,8 @@ class GpuProfiler : public Profiler {
         allocator_(allocator),
         owned_allocator_(std::move(owned_allocator)),
         stream_(stream),
-        options_(options) {}
+        options_(options),
+        trace_stream_pool_(stream_executor) {}
 
   absl::StatusOr<ExecutionOutput> Execute(
       Executable* executable, std::vector<ExecutionInput> inputs,
@@ -81,6 +87,7 @@ class GpuProfiler : public Profiler {
   std::unique_ptr<se::DeviceAddressAllocator> owned_allocator_;
   se::Stream* stream_;
   ProfileOptions options_;
+  StreamPool trace_stream_pool_;
 };
 
 }  // namespace gpu

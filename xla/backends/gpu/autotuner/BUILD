@@ -417,6 +417,7 @@ cc_library(
     srcs = ["gpu_profiler.cc"],
     hdrs = ["gpu_profiler.h"],
     deps = [
+        "//xla/service:stream_pool",
         "//xla:executable_run_options",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
