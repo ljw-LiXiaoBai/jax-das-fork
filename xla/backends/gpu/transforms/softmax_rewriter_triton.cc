@@ -1006,6 +1006,268 @@ absl::StatusOr<bool> SoftmaxRewriterTriton::RunImpl(
     }
     changed |= fused_statusor.value();
   }
+
+  // Rewrite half-swap RoPE concatenations fed by norm fusions into size-2 reverse so Triton can fuse norm + RoPE in a single full-row tile.
+  if (enable_norm_rewriter_) {
+    auto is_fed_by_norm_fusion = [](const HloInstruction* root) -> bool {
+      std::vector<std::pair<const HloInstruction*, int>> worklist = {{root, 0}};
+      absl::flat_hash_set<const HloInstruction*> visited;
+      while (!worklist.empty()) {
+        auto [cur, depth] = worklist.back();
+        worklist.pop_back();
+        if (!visited.insert(cur).second) continue;
+        if (cur->opcode() == HloOpcode::kFusion &&
+            cur->fusion_kind() == HloInstruction::FusionKind::kCustom) {
+          auto cfg = cur->backend_config<GpuBackendConfig>();
+          if (cfg.ok() && cfg->has_fusion_backend_config() &&
+              cfg->fusion_backend_config().kind() == kTritonFusionKind) {
+            return true;
+          }
+        }
+        if (cur->opcode() == HloOpcode::kReduce) return true;
+        if (depth >= 8) continue;
+        if (cur->IsElementwise() || cur->opcode() == HloOpcode::kConvert ||
+            cur->opcode() == HloOpcode::kBitcast ||
+            cur->opcode() == HloOpcode::kReshape ||
+            cur->opcode() == HloOpcode::kBroadcast) {
+          for (const HloInstruction* op : cur->operands()) {
+            worklist.push_back({op, depth + 1});
+          }
+        }
+      }
+      return false;
+    };
+    auto match_half_slice = [](HloInstruction* h, int64_t dim, int64_t start,
+                                int64_t limit,
+                                HloInstruction*& base_out) -> bool {
+      if (h->opcode() != HloOpcode::kSlice) return false;
+      const Shape& in_shape = h->operand(0)->shape();
+      int64_t rank = in_shape.dimensions().size();
+      for (int64_t i = 0; i < rank; ++i) {
+        if (h->slice_strides(i) != 1) return false;
+        if (i == dim) {
+          if (h->slice_starts(i) != start || h->slice_limits(i) != limit) {
+            return false;
+          }
+        } else if (h->slice_starts(i) != 0 ||
+                   h->slice_limits(i) != in_shape.dimensions(i)) {
+          return false;
+        }
+      }
+      base_out = h->mutable_operand(0);
+      return true;
+    };
+    auto build_half_swap = [](HloComputation* comp, HloInstruction* x,
+                               int64_t concat_dim, int64_t half,
+                               std::optional<PrimitiveType> neg_lhs,
+                               std::optional<PrimitiveType> neg_rhs)
+        -> std::pair<HloInstruction*, HloInstruction*> {
+      const PrimitiveType compute_type = x->shape().element_type();
+      std::vector<int64_t> split_dims;
+      split_dims.reserve(x->shape().dimensions().size() + 1);
+      for (int64_t i = 0; i < x->shape().dimensions().size(); ++i) {
+        if (i == concat_dim) {
+          split_dims.push_back(2);
+          split_dims.push_back(half);
+        } else {
+          split_dims.push_back(x->shape().dimensions(i));
+        }
+      }
+      Shape split_shape = ShapeUtil::MakeShape(compute_type, split_dims);
+      HloInstruction* x_2d =
+          comp->AddInstruction(HloInstruction::CreateReshape(split_shape, x));
+      HloInstruction* rev = comp->AddInstruction(
+          HloInstruction::CreateReverse(split_shape, x_2d, {concat_dim}));
+      const std::optional<PrimitiveType> negate_type = neg_lhs ? neg_lhs : neg_rhs;
+      if (negate_type) {
+        HloInstruction* negated = rev;
+        if (*negate_type != compute_type) {
+          negated = comp->AddInstruction(HloInstruction::CreateConvert(
+              ShapeUtil::ChangeElementType(split_shape, *negate_type), rev));
+        }
+        negated = comp->AddInstruction(HloInstruction::CreateUnary(
+            negated->shape(), HloOpcode::kNegate, negated));
+        if (*negate_type != compute_type) {
+          negated = comp->AddInstruction(
+              HloInstruction::CreateConvert(split_shape, negated));
+        }
+        if (neg_lhs && neg_rhs) {
+          rev = negated;
+        } else {
+          HloInstruction* mask = comp->AddInstruction(
+              HloInstruction::CreateConstant(LiteralUtil::CreateR1<bool>(
+                  {neg_lhs.has_value(), neg_rhs.has_value()})));
+          mask = comp->AddInstruction(HloInstruction::CreateBroadcast(
+              ShapeUtil::ChangeElementType(split_shape, PRED), mask,
+              {concat_dim}));
+          rev = comp->AddInstruction(HloInstruction::CreateTernary(
+              split_shape, HloOpcode::kSelect, mask, negated, rev));
+        }
+      }
+      return {x_2d, rev};
+    };
+
+    for (HloComputation* comp :
+         module->MakeNonfusionComputations(execution_threads)) {
+      std::vector<HloInstruction*> concats;
+      for (HloInstruction* instr : comp->instructions()) {
+        if (instr->opcode() == HloOpcode::kConcatenate &&
+            instr->operand_count() == 2 &&
+            primitive_util::IsFloatingPointType(
+                instr->shape().element_type())) {
+          concats.push_back(instr);
+        }
+      }
+      for (HloInstruction* concat : concats) {
+        int64_t concat_dim = concat->concatenate_dimension();
+        int64_t dim_size = concat->shape().dimensions(concat_dim);
+        if (dim_size < 4 || dim_size % 2 != 0) continue;
+        int64_t half = dim_size / 2;
+        if (concat->operand(0)->shape().dimensions(concat_dim) != half ||
+            concat->operand(1)->shape().dimensions(concat_dim) != half) {
+          continue;
+        }
+
+        // Pattern 1: concat([-]slice(x, half:2*half), [-]slice(x, 0:half)).
+        auto unwrap_neg = [](HloInstruction* h,
+                             std::optional<PrimitiveType>& negate_type) {
+          if (h->opcode() == HloOpcode::kNegate) {
+            negate_type = h->shape().element_type();
+            return h->mutable_operand(0);
+          }
+          // Float normalization can widen a negate and then convert back to the slice type.
+          if (h->opcode() == HloOpcode::kConvert) {
+            HloInstruction* negate = h->mutable_operand(0);
+            if (negate->opcode() == HloOpcode::kNegate &&
+                primitive_util::IsFloatingPointType(
+                    negate->shape().element_type())) {
+              HloInstruction* input = negate->mutable_operand(0);
+              if (input->opcode() == HloOpcode::kConvert &&
+                  input->operand(0)->shape().element_type() ==
+                      h->shape().element_type()) {
+                negate_type = negate->shape().element_type();
+                return input->mutable_operand(0);
+              }
+            }
+          }
+          return h;
+        };
+        std::optional<PrimitiveType> neg0, neg1;
+        HloInstruction* lhs = unwrap_neg(concat->mutable_operand(0), neg0);
+        HloInstruction* rhs = unwrap_neg(concat->mutable_operand(1), neg1);
+        HloInstruction *base0 = nullptr, *base1 = nullptr;
+        // The two slices must see the same value, including any rounding in their input.
+        if (match_half_slice(lhs, concat_dim, half, dim_size, base0) &&
+            match_half_slice(rhs, concat_dim, 0, half, base1) &&
+            base0 == base1 &&
+            base0->shape().dimensions(concat_dim) == dim_size &&
+            (!neg0 || !neg1 || neg0 == neg1) &&
+            is_fed_by_norm_fusion(base0)) {
+          auto [x_2d, rot_2d] = build_half_swap(
+              comp, base0, concat_dim, half, neg0, neg1);
+          HloInstruction* out = comp->AddInstruction(
+              HloInstruction::CreateReshape(concat->shape(), rot_2d));
+          ABSL_RETURN_IF_ERROR(comp->ReplaceInstruction(concat, out));
+          changed = true;
+          continue;
+        }
+
+        // Pattern 2: concat(x1*c - x2*s, x2*c + x1*s) for per-head RoPE.
+        HloInstruction* p0 = concat->mutable_operand(0);
+        HloInstruction* p1 = concat->mutable_operand(1);
+        // Identical elementwise conversions commute with concatenation.
+        std::vector<PrimitiveType> result_converts;
+        while (p0->opcode() == HloOpcode::kConvert &&
+               p1->opcode() == HloOpcode::kConvert &&
+               p0->shape().element_type() == p1->shape().element_type()) {
+          result_converts.push_back(p0->shape().element_type());
+          p0 = p0->mutable_operand(0);
+          p1 = p1->mutable_operand(0);
+        }
+        if (p0->opcode() != HloOpcode::kSubtract ||
+            p1->opcode() != HloOpcode::kAdd ||
+            p0->shape().element_type() != p1->shape().element_type()) {
+          continue;
+        }
+        HloInstruction* p0_l = p0->mutable_operand(0);
+        HloInstruction* p0_r = p0->mutable_operand(1);
+        HloInstruction* p1_l = p1->mutable_operand(0);
+        HloInstruction* p1_r = p1->mutable_operand(1);
+        if (p0_l->opcode() != HloOpcode::kMultiply ||
+            p0_r->opcode() != HloOpcode::kMultiply ||
+            p1_l->opcode() != HloOpcode::kMultiply ||
+            p1_r->opcode() != HloOpcode::kMultiply) {
+          continue;
+        }
+        auto match_mul_slice = [&](HloInstruction* mul, int64_t start,
+                                   int64_t limit, HloInstruction*& base,
+                                   HloInstruction*& other) -> bool {
+          if (match_half_slice(mul->mutable_operand(0), concat_dim, start,
+                               limit, base)) {
+            other = mul->mutable_operand(1);
+            return true;
+          }
+          if (match_half_slice(mul->mutable_operand(1), concat_dim, start,
+                               limit, base)) {
+            other = mul->mutable_operand(0);
+            return true;
+          }
+          return false;
+        };
+        HloInstruction *b_x1 = nullptr, *b_x2 = nullptr;
+        HloInstruction *c_op = nullptr, *s_op = nullptr;
+        if (!match_mul_slice(p0_l, 0, half, b_x1, c_op) ||
+            !match_mul_slice(p0_r, half, dim_size, b_x2, s_op) ||
+            b_x1 != b_x2 || !is_fed_by_norm_fusion(b_x1)) {
+          continue;
+        }
+        auto match_p1_pair = [&](HloInstruction* m_x2c,
+                                 HloInstruction* m_x1s) -> bool {
+          HloInstruction *b1 = nullptr, *b2 = nullptr;
+          HloInstruction *c1 = nullptr, *s1 = nullptr;
+          return match_mul_slice(m_x2c, half, dim_size, b1, c1) &&
+                 match_mul_slice(m_x1s, 0, half, b2, s1) &&
+                 b1 == b_x1 && b2 == b_x1 && c1 == c_op && s1 == s_op;
+        };
+        if (!match_p1_pair(p1_l, p1_r) && !match_p1_pair(p1_r, p1_l)) {
+          continue;
+        }
+        PrimitiveType compute_type = p0->shape().element_type();
+        auto [x_2d, rot_2d] = build_half_swap(comp, b_x1, concat_dim, half,
+                                              /*neg_lhs=*/compute_type,
+                                              /*neg_rhs=*/std::nullopt);
+        const Shape& split_shape = x_2d->shape();
+        int64_t orig_rank = concat->shape().dimensions().size();
+        std::vector<int64_t> bcast_dims;
+        bcast_dims.reserve(orig_rank);
+        for (int64_t i = 0; i < orig_rank; ++i) {
+          bcast_dims.push_back(i < concat_dim ? i : i + 1);
+        }
+        HloInstruction* c_2d = comp->AddInstruction(
+            HloInstruction::CreateBroadcast(split_shape, c_op, bcast_dims));
+        HloInstruction* s_2d = comp->AddInstruction(
+            HloInstruction::CreateBroadcast(split_shape, s_op, bcast_dims));
+        HloInstruction* xc = comp->AddInstruction(HloInstruction::CreateBinary(
+            split_shape, HloOpcode::kMultiply, x_2d, c_2d));
+        HloInstruction* rs = comp->AddInstruction(HloInstruction::CreateBinary(
+            split_shape, HloOpcode::kMultiply, rot_2d, s_2d));
+        HloInstruction* out_2d = comp->AddInstruction(
+            HloInstruction::CreateBinary(split_shape, HloOpcode::kAdd, xc, rs));
+        Shape out_compute_shape =
+            ShapeUtil::ChangeElementType(concat->shape(), compute_type);
+        HloInstruction* out = comp->AddInstruction(
+            HloInstruction::CreateReshape(out_compute_shape, out_2d));
+        for (auto type = result_converts.rbegin();
+             type != result_converts.rend(); ++type) {
+          out = comp->AddInstruction(
+              HloInstruction::CreateConvert(
+                  ShapeUtil::ChangeElementType(concat->shape(), *type), out));
+        }
+        ABSL_RETURN_IF_ERROR(comp->ReplaceInstruction(concat, out));
+        changed = true;
+      }
+    }
+  }
   return changed;
 }
 

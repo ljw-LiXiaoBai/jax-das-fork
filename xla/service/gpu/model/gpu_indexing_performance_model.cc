@@ -687,6 +687,8 @@ int64_t GpuPerformanceModelWithIndexingAnalysis::FlopsPerElement(
     case HloOpcode::kIota:
     case HloOpcode::kPad:
     case HloOpcode::kParameter:
+    case HloOpcode::kReshape:
+    case HloOpcode::kReverse:
     case HloOpcode::kSlice:
     case HloOpcode::kTranspose:
     case HloOpcode::kTuple:

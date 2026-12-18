@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The TensorFlow Authors. All Rights Reserved.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -1174,6 +1178,12 @@ std::vector<OperandIndexingSet> GetOperandIndexingMaps(
                     pad_indexing_map.map().GetRangeVars(),
                     pad_indexing_map.map().GetRTVars()}}});
     indexing_maps.push_back({*operands_indexing.indexing_maps[1].begin()});
+  } else if (hlo.opcode() == HloOpcode::kReverse &&
+             hlo.dimensions().size() == 1 &&
+             hlo.shape().dimensions(hlo.dimensions(0)) == 2) {
+    // Full-tile size-2 reverse executes in-register without negative strides.
+    indexing_maps.push_back(
+        {OperandIndexing{CreateIdentityMap(hlo.shape(), mlir_context)}});
   } else {
     for (const auto& map_set : operands_indexing.indexing_maps) {
       CHECK_EQ(map_set.size(), 1);  // Crash OK

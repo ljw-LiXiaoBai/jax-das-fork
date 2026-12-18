@@ -1359,6 +1359,206 @@ ENTRY main {
               GmockMatch(m::Divide(m::Op(), m::Broadcast(m::Reduce()))));
 }
 
+TEST_F(NormRewriterTritonTest, RewritesHalfSwapRopeConcatAfterNormFusion) {
+  const std::string hlo_string = R"(
+HloModule rmsnorm_rope
+add_comp {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT s = f32[] add(a, b)
+}
+ENTRY main {
+  q = f32[32,128]{1,0} parameter(0)
+  sq = f32[32,128]{1,0} multiply(q, q)
+  zero = f32[] constant(0)
+  rsum = f32[32]{0} reduce(sq, zero), dimensions={1}, to_apply=add_comp
+  inv_n = f32[] constant(0.0078125)
+  inv_nb = f32[32]{0} broadcast(inv_n), dimensions={}
+  mean = f32[32]{0} multiply(rsum, inv_nb)
+  eps = f32[] constant(1e-6)
+  epsb = f32[32]{0} broadcast(eps), dimensions={}
+  var = f32[32]{0} add(mean, epsb)
+  rstd = f32[32]{0} rsqrt(var)
+  rstdb = f32[32,128]{1,0} broadcast(rstd), dimensions={0}
+  norm = f32[32,128]{1,0} multiply(q, rstdb)
+  s_hi = f32[32,64]{1,0} slice(norm), slice={[0:32], [64:128]}
+  neg_hi = f32[32,64]{1,0} negate(s_hi)
+  s_lo = f32[32,64]{1,0} slice(norm), slice={[0:32], [0:64]}
+  ROOT rot = f32[32,128]{1,0} concatenate(neg_hi, s_lo), dimensions={1}
+})";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(norm_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_TRUE(verifier().Run(module.get()).status().ok());
+  bool has_reverse = false;
+  bool has_concat = false;
+  for (const HloInstruction* instr : module->entry_computation()->instructions()) {
+    if (instr->opcode() == HloOpcode::kReverse) has_reverse = true;
+    if (instr->opcode() == HloOpcode::kConcatenate) has_concat = true;
+  }
+  EXPECT_TRUE(has_reverse);
+  EXPECT_FALSE(has_concat);
+}
+
+TEST_F(NormRewriterTritonTest, KeepsPartialHalfSwapSlicesAfterNormFusion) {
+  const char* hlo = R"(
+HloModule partial_half_swap
+add_comp {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT s = f32[] add(a, b)
+}
+ENTRY main {
+  q = f32[32,128]{1,0} parameter(0)
+  sq = f32[32,128]{1,0} multiply(q, q)
+  zero = f32[] constant(0)
+  rsum = f32[32]{0} reduce(sq, zero), dimensions={1}, to_apply=add_comp
+  inv_n = f32[] constant(0.0078125)
+  inv_nb = f32[32]{0} broadcast(inv_n), dimensions={}
+  mean = f32[32]{0} multiply(rsum, inv_nb)
+  eps = f32[] constant(1e-6)
+  epsb = f32[32]{0} broadcast(eps), dimensions={}
+  var = f32[32]{0} add(mean, epsb)
+  rstd = f32[32]{0} rsqrt(var)
+  rstdb = f32[32,128]{1,0} broadcast(rstd), dimensions={0}
+  norm = f32[32,128]{1,0} multiply(q, rstdb)
+  mid = f32[32,32]{1,0} slice(norm), slice={[0:32], [32:64]}
+  neg_mid = f32[32,32]{1,0} negate(mid)
+  lo = f32[32,32]{1,0} slice(norm), slice={[0:32], [0:32]}
+  ROOT rot = f32[32,64]{1,0} concatenate(neg_mid, lo), dimensions={1}
+})";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  EXPECT_THAT(norm_rewriter_.Run(module.get()), IsOkAndHolds(false));
+  ASSERT_OK(verifier().Run(module.get()).status());
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kConcatenate);
+}
+
+TEST_F(NormRewriterTritonTest, RewritesPerHeadRopeConcatAfterNormFusion) {
+  const std::string hlo_string = R"(
+HloModule perhead_rope
+add_comp {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT s = f32[] add(a, b)
+}
+ENTRY main {
+  q = f32[32,128]{1,0} parameter(0)
+  c = f32[32,64]{1,0} parameter(1)
+  s = f32[32,64]{1,0} parameter(2)
+  sq = f32[32,128]{1,0} multiply(q, q)
+  zero = f32[] constant(0)
+  rsum = f32[32]{0} reduce(sq, zero), dimensions={1}, to_apply=add_comp
+  inv_n = f32[] constant(0.0078125)
+  inv_nb = f32[32]{0} broadcast(inv_n), dimensions={}
+  mean = f32[32]{0} multiply(rsum, inv_nb)
+  eps = f32[] constant(1e-6)
+  epsb = f32[32]{0} broadcast(eps), dimensions={}
+  var = f32[32]{0} add(mean, epsb)
+  rstd = f32[32]{0} rsqrt(var)
+  rstdb = f32[32,128]{1,0} broadcast(rstd), dimensions={0}
+  norm = f32[32,128]{1,0} multiply(q, rstdb)
+  x1 = f32[32,64]{1,0} slice(norm), slice={[0:32], [0:64]}
+  x2 = f32[32,64]{1,0} slice(norm), slice={[0:32], [64:128]}
+  p0 = f32[32,64]{1,0} subtract(multiply(x1, c), multiply(x2, s))
+  p1 = f32[32,64]{1,0} add(multiply(x2, c), multiply(x1, s))
+  ROOT out = f32[32,128]{1,0} concatenate(p0, p1), dimensions={1}
+})";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(norm_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_TRUE(verifier().Run(module.get()).status().ok());
+  bool has_reverse = false;
+  bool has_concat = false;
+  for (const HloInstruction* instr : module->entry_computation()->instructions()) {
+    if (instr->opcode() == HloOpcode::kReverse) has_reverse = true;
+    if (instr->opcode() == HloOpcode::kConcatenate) has_concat = true;
+  }
+  EXPECT_TRUE(has_reverse);
+  EXPECT_FALSE(has_concat);
+}
+
+TEST_F(NormRewriterTritonTest, PreservesRopeHalfSwapRounding) {
+  const char* hlo = R"(
+HloModule half_swap_rounding
+add_comp {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT s = f32[] add(a, b)
+}
+ENTRY main {
+  input = f32[8,4,2]{2,1,0} parameter(0)
+  zero = f32[] constant(0)
+  x = f32[8,4]{1,0} reduce(input, zero), dimensions={2}, to_apply=add_comp
+  rounded = bf16[8,4]{1,0} convert(x)
+  wide = f32[8,4]{1,0} convert(rounded)
+  lo = f32[8,2]{1,0} slice(x), slice={[0:8], [0:2]}
+  hi = f32[8,2]{1,0} slice(x), slice={[0:8], [2:4]}
+  pre_rounded_hi = f32[8,2]{1,0} slice(wide), slice={[0:8], [2:4]}
+  pre_rounded = f32[8,4]{1,0} concatenate(pre_rounded_hi, lo), dimensions={1}
+  hi_bf16 = bf16[8,2]{1,0} convert(hi)
+  hi_f32 = f32[8,2]{1,0} convert(hi_bf16)
+  post_rounded = f32[8,4]{1,0} concatenate(hi_f32, lo), dimensions={1}
+  lo_bf16 = bf16[8,2]{1,0} slice(rounded), slice={[0:8], [0:2]}
+  high_bf16 = bf16[8,2]{1,0} slice(rounded), slice={[0:8], [2:4]}
+  high_f32 = f32[8,2]{1,0} convert(high_bf16)
+  neg = f32[8,2]{1,0} negate(high_f32)
+  neg_bf16 = bf16[8,2]{1,0} convert(neg)
+  normalized_negate = bf16[8,4]{1,0} concatenate(neg_bf16, lo_bf16), dimensions={1}
+  ROOT out = (f32[8,4]{1,0}, f32[8,4]{1,0}, bf16[8,4]{1,0}) tuple(pre_rounded, post_rounded, normalized_negate)
+})";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  EXPECT_THAT(norm_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  ASSERT_OK(verifier().Run(module.get()).status());
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kConcatenate);
+  EXPECT_EQ(root->operand(1)->opcode(), HloOpcode::kConcatenate);
+  EXPECT_THAT(root->operand(2),
+              GmockMatch(m::Reshape(m::Select(
+                  m::Broadcast(m::Constant()),
+                  m::Convert(m::Negate(m::Convert(m::Reverse()))),
+                  m::Reverse()))));
+}
+
+TEST_F(NormRewriterTritonTest, PreservesPerHeadRopeRounding) {
+  const char* hlo = R"(
+HloModule perhead_rounding
+add_comp {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT s = f32[] add(a, b)
+}
+ENTRY main {
+  input = f32[8,4,2]{2,1,0} parameter(0)
+  c = f32[8,2]{1,0} parameter(1)
+  s = f32[8,2]{1,0} parameter(2)
+  zero = f32[] constant(0)
+  x = f32[8,4]{1,0} reduce(input, zero), dimensions={2}, to_apply=add_comp
+  x1 = f32[8,2]{1,0} slice(x), slice={[0:8], [0:2]}
+  x2 = f32[8,2]{1,0} slice(x), slice={[0:8], [2:4]}
+  c_bf16 = bf16[8,2]{1,0} convert(c)
+  c_f32 = f32[8,2]{1,0} convert(c_bf16)
+  p0 = f32[8,2]{1,0} subtract(multiply(x1, c), multiply(x2, s))
+  p1 = f32[8,2]{1,0} add(multiply(x2, c), multiply(x1, s))
+  p1_diff_c = f32[8,2]{1,0} add(multiply(x2, c_f32), multiply(x1, s))
+  p0_bf16 = bf16[8,2]{1,0} convert(p0)
+  p1_bf16 = bf16[8,2]{1,0} convert(p1)
+  p0_rounded = f32[8,2]{1,0} convert(p0_bf16)
+  p1_rounded = f32[8,2]{1,0} convert(p1_bf16)
+  mixed_c = f32[8,4]{1,0} concatenate(p0, p1_diff_c), dimensions={1}
+  mixed_result = f32[8,4]{1,0} concatenate(p0, p1_rounded), dimensions={1}
+  same_result = f32[8,4]{1,0} concatenate(p0_rounded, p1_rounded), dimensions={1}
+  ROOT out = (f32[8,4]{1,0}, f32[8,4]{1,0}, f32[8,4]{1,0}) tuple(mixed_c, mixed_result, same_result)
+})";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  EXPECT_THAT(norm_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  ASSERT_OK(verifier().Run(module.get()).status());
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kConcatenate);
+  EXPECT_EQ(root->operand(1)->opcode(), HloOpcode::kConcatenate);
+  EXPECT_THAT(root->operand(2),
+              GmockMatch(m::Convert(m::Convert(m::Reshape(m::Add())))));
+  EXPECT_EQ(root->operand(2)->operand(0)->shape().element_type(), BF16);
+}
+
 INSTANTIATE_TEST_SUITE_P(SoftmaxRewriterTritonTestSuite,
                          SoftmaxRewriterTritonTest, ::testing::Bool(),
                          [](const ::testing::TestParamInfo<bool>& info) {

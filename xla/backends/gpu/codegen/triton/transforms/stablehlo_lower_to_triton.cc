@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -1053,8 +1057,9 @@ class StableHLOLowerToTritonPass
     // Stage 1: Lowering and Canonicalization.
     {
       mlir::RewritePatternSet patterns(mlir_context);
-      patterns.add<LowerTranspose, LowerIotaToMakeRange, LowerBroadcastInDim,
-                   LowerReduce, LowerReshape, LowerAllReduce>(mlir_context);
+      patterns.add<LowerTranspose, LowerReverse, LowerIotaToMakeRange,
+                   LowerBroadcastInDim, LowerReduce, LowerReshape,
+                   LowerAllReduce>(mlir_context);
       patterns.add<CanonicalizeDotGeneral>(mlir_context);
       patterns.add<LowerDotGeneral>(mlir_context, warp_specialization_allowed_);
       if (mlir::failed(mlir::applyPatternsGreedily(getOperation(),

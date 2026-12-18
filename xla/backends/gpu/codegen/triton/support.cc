@@ -888,6 +888,17 @@ CodegenDecision IsTritonSupportedInstructionImpl(
     case HloOpcode::kTranspose:
       return CodegenDecision(instr.shape().element_type() != S4,
                              "S4 is not supported.");
+    case HloOpcode::kReverse: {
+      if (instr.shape().element_type() == S4) {
+        return CodegenDecision::Forbid("S4 is not supported.");
+      }
+      if (instr.dimensions().size() == 1 &&
+          instr.shape().dimensions(instr.dimensions(0)) == 2) {
+        return CodegenDecision::Allow();
+      }
+      return CodegenDecision::Forbid(
+          "Only single-dimension size-2 reverse is supported in Triton.");
+    }
     case HloOpcode::kDot:
       return IsTritonSupportedDot(*Cast<HloDotInstruction>(&instr),
                                   gpu_version);

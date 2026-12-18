@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -120,29 +124,37 @@ double BandwidthUtilizationRateHeuristicForTiledMemoryAccessImpl(
 
   // Compute the number of elements in the contiguous part of the tile.
   int64_t contiguous_elements = 1;
+  int64_t num_strided_slices = 1;
+  int64_t inner_volume = 1;
+  int64_t min_strided_jump_elements = 0;
+  bool broke_contiguity = false;
   for (const auto dim_idx : shape.layout().minor_to_major()) {
-    // This dimension is strided, so it's not contiguous.
-    if (hbm_access_instr.tile_stride(dim_idx) != 1) {
-      break;
-    }
-
     int64_t tile_size = hbm_access_instr.tile_size(dim_idx);
     int64_t dim_size = shape.dimensions(dim_idx);
+    int64_t clamped_tile = std::min(tile_size, dim_size);
 
-    // Make sure to ignore the mask if there is one.
-    contiguous_elements *= std::min(tile_size, dim_size);
-
-    // This dimension is only partially captured, so more major dimensions are
-    // necessarily not captured contiguously.
-    if (tile_size < dim_size) {
-      break;
+    if (!broke_contiguity) {
+      if (hbm_access_instr.tile_stride(dim_idx) != 1) {
+        broke_contiguity = true;
+      } else {
+        contiguous_elements *= clamped_tile;
+        if (tile_size < dim_size) {
+          broke_contiguity = true;
+        }
+      }
+    } else if (clamped_tile > 1) {
+      if (min_strided_jump_elements == 0) {
+        min_strided_jump_elements = inner_volume;
+      }
+      num_strided_slices *= clamped_tile;
     }
+    inner_volume *= dim_size;
   }
 
   // Compute the size of the contiguous part of the tile in bytes.
-  int64_t contiguous_bytes_accessed =
-      contiguous_elements *
+  int64_t elem_bytes =
       ShapeUtil::ByteSizeOfPrimitiveType(hlo->shape().element_type());
+  int64_t contiguous_bytes_accessed = contiguous_elements * elem_bytes;
 
   // Memory accesses are fully coalesced if the memory access uses exactly a
   // multiple of the DRAM->L2 cache line size contiguously.
@@ -151,7 +163,16 @@ double BandwidthUtilizationRateHeuristicForTiledMemoryAccessImpl(
   int64_t effective_bytes_accessed =
       transaction_size_bytes *
       CeilOfRatio(contiguous_bytes_accessed, transaction_size_bytes);
-  return 1.0 * contiguous_bytes_accessed / effective_bytes_accessed;
+  double utilization =
+      1.0 * contiguous_bytes_accessed / effective_bytes_accessed;
+
+  // Penalize large-stride outer tiling on HCU that causes TLB/L2 thrashing.
+  if (device_info.gpu_compute_capability().IsRocm() &&
+      num_strided_slices > 1 &&
+      min_strided_jump_elements * elem_bytes >= 65536) {
+    utilization /= std::min<double>(num_strided_slices, 8.0);
+  }
+  return utilization;
 }
 }  // namespace
 

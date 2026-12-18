@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -418,8 +422,8 @@ class XTileLowerToTritonPass
   void runOnOperation() override {
     mlir::MLIRContext* mlir_context = &getContext();
     mlir::RewritePatternSet patterns(mlir_context);
-    patterns.add<CanonicalizeDotScaled, LowerDotScaled, LowerReshape, LowerScan,
-                 LowerTranspose>(mlir_context);
+    patterns.add<CanonicalizeDotScaled, LowerDotScaled, LowerReshape,
+                 LowerReverse, LowerScan, LowerTranspose>(mlir_context);
     if (mlir::failed(
             mlir::applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       return signalPassFailure();

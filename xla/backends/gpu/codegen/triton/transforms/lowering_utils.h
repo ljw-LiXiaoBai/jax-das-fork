@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -46,6 +50,16 @@ class LowerTranspose : public mlir::OpRewritePattern<stablehlo::TransposeOp> {
 
   mlir::LogicalResult matchAndRewrite(
       stablehlo::TransposeOp op,
+      mlir::PatternRewriter& rewriter) const override;
+};
+
+// Lowers single-dimension size-2 stablehlo.reverse via split/join.
+class LowerReverse : public mlir::OpRewritePattern<stablehlo::ReverseOp> {
+ public:
+  using OpRewritePattern::OpRewritePattern;
+
+  mlir::LogicalResult matchAndRewrite(
+      stablehlo::ReverseOp op,
       mlir::PatternRewriter& rewriter) const override;
 };
 

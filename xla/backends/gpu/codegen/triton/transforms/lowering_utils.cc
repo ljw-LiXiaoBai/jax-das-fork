@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -226,6 +230,73 @@ mlir::LogicalResult LowerTranspose::matchAndRewrite(
       llvm::to_vector_of<int32_t>(op.getPermutation());
   rewriter.replaceOpWithNewOp<ttir::TransOp>(op, op.getResult().getType(),
                                              op.getOperand(), permutation);
+  return mlir::success();
+}
+
+mlir::LogicalResult LowerReverse::matchAndRewrite(
+    stablehlo::ReverseOp op, mlir::PatternRewriter& rewriter) const {
+  auto dims = op.getDimensions();
+  auto tensor_type = mlir::dyn_cast<RankedTensorType>(op.getType());
+  if (!tensor_type || dims.size() != 1) {
+    return rewriter.notifyMatchFailure(op, "only single-dim reverse supported");
+  }
+  int64_t rev_dim = dims[0];
+  int64_t rank = tensor_type.getRank();
+  if (rev_dim < 0 || rev_dim >= rank || tensor_type.getDimSize(rev_dim) != 2) {
+    return rewriter.notifyMatchFailure(op, "only size-2 reverse supported");
+  }
+
+  mlir::Location loc = op.getLoc();
+  Value val = op.getOperand();
+  if (rank == 1) {
+    auto expanded_type =
+        RankedTensorType::get({1, 2}, tensor_type.getElementType());
+    Value reshaped = ttir::ReshapeOp::create(rewriter, loc, expanded_type, val,
+                                             /*allow_reorder=*/false);
+    auto split = ttir::SplitOp::create(rewriter, loc, reshaped);
+    Value joined = ttir::JoinOp::create(rewriter, loc, split.getResult(1),
+                                        split.getResult(0));
+    rewriter.replaceOpWithNewOp<ttir::ReshapeOp>(op, tensor_type, joined,
+                                                 /*allow_reorder=*/false);
+    return mlir::success();
+  }
+
+  SmallVector<int32_t> to_last;
+  SmallVector<int64_t> trans_shape;
+  if (rev_dim != rank - 1) {
+    to_last.reserve(rank);
+    trans_shape.reserve(rank);
+    for (int64_t i = 0; i < rank; ++i) {
+      if (i != rev_dim) {
+        to_last.push_back(i);
+        trans_shape.push_back(tensor_type.getDimSize(i));
+      }
+    }
+    to_last.push_back(rev_dim);
+    trans_shape.push_back(2);
+    auto trans_type =
+        RankedTensorType::get(trans_shape, tensor_type.getElementType());
+    val = ttir::TransOp::create(rewriter, loc, trans_type, val, to_last);
+  }
+
+  auto split = ttir::SplitOp::create(rewriter, loc, val);
+  Value joined = ttir::JoinOp::create(rewriter, loc, split.getResult(1),
+                                      split.getResult(0));
+
+  if (rev_dim != rank - 1) {
+    SmallVector<int32_t> from_last(rank);
+    for (int64_t i = 0; i < rev_dim; ++i) {
+      from_last[i] = i;
+    }
+    from_last[rev_dim] = rank - 1;
+    for (int64_t i = rev_dim + 1; i < rank; ++i) {
+      from_last[i] = i - 1;
+    }
+    rewriter.replaceOpWithNewOp<ttir::TransOp>(op, tensor_type, joined,
+                                               from_last);
+  } else {
+    rewriter.replaceOp(op, joined);
+  }
   return mlir::success();
 }
 

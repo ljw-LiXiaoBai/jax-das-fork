@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -94,8 +98,8 @@ std::optional<absl::string_view> IsLegalStablehloOp(mlir::Operation* op) {
           mlir::stablehlo::PowOp, mlir::stablehlo::RealOp,
           mlir::stablehlo::ReduceOp, mlir::stablehlo::RemOp,
           mlir::stablehlo::ReshapeOp, mlir::stablehlo::ReturnOp,
-          mlir::stablehlo::SubtractOp, mlir::stablehlo::TransposeOp,
-          mlir::stablehlo::XorOp
+          mlir::stablehlo::ReverseOp, mlir::stablehlo::SubtractOp,
+          mlir::stablehlo::TransposeOp, mlir::stablehlo::XorOp
           // go/keep-sorted end
           >(op)) {
     return std::nullopt;

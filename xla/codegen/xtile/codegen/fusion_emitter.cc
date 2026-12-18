@@ -1086,6 +1086,25 @@ absl::StatusOr<TensorValue> EmitTiledHloInstruction(
                               values[tiled_hlo.operand(0)]);
   }
 
+  if (hlo->opcode() == HloOpcode::kReverse) {
+    TensorValue input = values[tiled_hlo.operand(0)];
+    const Layout& layout = hlo->shape().layout();
+    int64_t rank = hlo->shape().dimensions().size();
+    SmallVector<int64_t> storage_dims;
+    storage_dims.reserve(hlo->dimensions().size());
+    for (int64_t logical_dim : hlo->dimensions()) {
+      for (int64_t s = 0; s < rank; ++s) {
+        if (layout.minor_to_major()[rank - 1 - s] == logical_dim) {
+          storage_dims.push_back(s);
+          break;
+        }
+      }
+    }
+    return mlir::cast<TensorValue>(mlir::stablehlo::ReverseOp::create(
+        b, input.getType(), input, b.getDenseI64ArrayAttr(storage_dims))
+                                       .getResult());
+  }
+
   // Slice is currently supported only as an operation on indices
   // which is pushed to loads and stores. We don't generate any further code.
   if (hlo->opcode() == HloOpcode::kSlice) {

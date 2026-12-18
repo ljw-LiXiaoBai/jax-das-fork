@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -142,6 +146,32 @@ TiledEmitterConstraints::DeriveCustomConstraints(
           Interval{1, 1}};
       result.push_back(CustomConstraints{
           identity_map, ConstraintExpression(stride_constraint)});
+      continue;
+    }
+
+    // Require reversed dimensions to be captured in full within a single tile.
+    if (hlo->opcode() == HloOpcode::kReverse) {
+      SymbolicMap size_map = instruction->symbolic_tile().size_map();
+      MLIRContext* ctx = size_map.GetContext();
+      SymbolicMap identity_map =
+          SymbolicMap::GetMultiDimIdentityMap(size_map.GetNumDims(), ctx);
+      for (int64_t rev_dim : hlo->dimensions()) {
+        int64_t dim_size = hlo->shape().dimensions(rev_dim);
+        ConstraintExpression::Constraint size_constraint{
+            CreateDimExpr(rev_dim, ctx), Interval{dim_size, dim_size}};
+        result.push_back(
+            CustomConstraints{size_map, ConstraintExpression(size_constraint)});
+        ConstraintExpression::Constraint offset_constraint{
+            instruction->symbolic_tile().offset_map().GetResult(rev_dim),
+            Interval{0, 0}};
+        result.push_back(CustomConstraints{
+            identity_map, ConstraintExpression(offset_constraint)});
+        ConstraintExpression::Constraint stride_constraint{
+            instruction->symbolic_tile().stride_map().GetResult(rev_dim),
+            Interval{1, 1}};
+        result.push_back(CustomConstraints{
+            identity_map, ConstraintExpression(stride_constraint)});
+      }
       continue;
     }
   }
