@@ -205,15 +205,19 @@ void CollapseRedundantLowPrecisionRoundTrips(HloComputation* computation) {
     const PrimitiveType wide_type = wide->shape().element_type();
     if (!primitive_util::IsFloatingPointType(wide_type)) continue;
 
-    // Step through the optional broadcast that spreads a per-row value over the row before it is used at full precision again.
+    // Step through optional broadcast and bitcast between narrow and wide converts.
     HloInstruction* carrier = wide->mutable_operand(0);
-    bool crosses_broadcast = false;
+    const HloInstruction* broadcast = nullptr;
+    const HloInstruction* bitcast = nullptr;
     if (carrier->opcode() == HloOpcode::kBroadcast) {
-      crosses_broadcast = true;
+      broadcast = carrier;
+      carrier = carrier->mutable_operand(0);
+    }
+    if (carrier->opcode() == HloOpcode::kBitcast) {
+      bitcast = carrier;
       carrier = carrier->mutable_operand(0);
     }
 
-    // Collapse a widening round-trip only when the low-precision value is consumed solely by that widening.
     if (carrier->opcode() != HloOpcode::kConvert) continue;
     const PrimitiveType narrow_type = carrier->shape().element_type();
     if (!primitive_util::IsFloatingPointType(narrow_type)) continue;
@@ -223,14 +227,22 @@ void CollapseRedundantLowPrecisionRoundTrips(HloComputation* computation) {
     }
     HloInstruction* source = carrier->mutable_operand(0);
     if (source->shape().element_type() != wide_type) continue;
-    if (carrier->user_count() != 1 || carrier->users()[0] != wide->operand(0)) {
+    if (carrier->user_count() != 1 ||
+        (bitcast != nullptr && bitcast->user_count() != 1) ||
+        (broadcast != nullptr && broadcast->user_count() != 1)) {
       continue;
     }
 
     HloInstruction* replacement = source;
-    if (crosses_broadcast) {
+    if (bitcast != nullptr) {
+      Shape bc_shape = bitcast->shape();
+      bc_shape.set_element_type(wide_type);
+      replacement = computation->AddInstruction(
+          HloInstruction::CreateBitcast(bc_shape, replacement));
+    }
+    if (broadcast != nullptr) {
       replacement = computation->AddInstruction(HloInstruction::CreateBroadcast(
-          wide->shape(), source, wide->operand(0)->dimensions()));
+          wide->shape(), replacement, broadcast->dimensions()));
     }
     ABSL_CHECK_OK(computation->ReplaceInstruction(wide, replacement));
   }
@@ -599,7 +611,7 @@ HloInstruction* FindRsqrtInClosure(HloInstruction* start,
 // Walks down operand 0 through operations that a Triton fusion may absorb without changing the fusion's memory traffic, and returns the first instruction with `opcode`, or nullptr.
 HloInstruction* FollowFirstOperand(HloInstruction* start, HloOpcode opcode,
                                    const se::GpuComputeCapability& cc,
-                                   int max_depth = 8) {
+                                   int max_depth = 12) {
   HloInstruction* cur = start;
   for (int i = 0; i < max_depth && cur != nullptr; ++i) {
     if (cur->opcode() == opcode) {
@@ -613,7 +625,9 @@ HloInstruction* FollowFirstOperand(HloInstruction* start, HloOpcode opcode,
     if (!IsTritonSupportedInstruction(*cur, cc)) {
       return nullptr;
     }
-    cur = cur->operand_count() > 0 ? cur->mutable_operand(0) : nullptr;
+    cur = cur->operand_count() == 2
+              ? ChooseOperandForFusionProcessing(cur)
+              : (cur->operand_count() > 0 ? cur->mutable_operand(0) : nullptr);
   }
   return nullptr;
 }
@@ -672,7 +686,16 @@ DiamondMatchingDecision MatchesTritonCompatibleNormDiamondImpl(
   if (!IsTritonSupportedInstruction(*root, cc)) {
     return FusionDecision::Forbid("Norm root is not supported by Triton.");
   }
-  const int64_t last_dim = root->shape().dimensions_size() - 1;
+  // Degenerate-dim removal lowers reduce rank; match against operand's last dim.
+  auto is_matching_last_dim_reduction = [&](const HloInstruction* reduce) {
+    if (reduce == nullptr || reduce->dimensions().size() != 1) {
+      return false;
+    }
+    const Shape& in_shape = reduce->operand(0)->shape();
+    return reduce->dimensions(0) == in_shape.dimensions_size() - 1 &&
+           in_shape.dimensions().back() == root->shape().dimensions().back() &&
+           static_cast<bool>(ShouldFuseReduction(*reduce, cc));
+  };
 
   // The rsqrt of the variance.
   HloInstruction* rsqrt = FindRsqrtInClosure(root, cc);
@@ -682,8 +705,7 @@ DiamondMatchingDecision MatchesTritonCompatibleNormDiamondImpl(
 
   HloInstruction* var_reduce =
       FollowFirstOperand(rsqrt->mutable_operand(0), HloOpcode::kReduce, cc);
-  if (var_reduce == nullptr || var_reduce->dimensions().size() != 1 ||
-      var_reduce->dimensions(0) != last_dim) {
+  if (!is_matching_last_dim_reduction(var_reduce)) {
     return FusionDecision::Forbid(
         "rsqrt is not fed by a last-dimension reduction.");
   }
@@ -719,8 +741,7 @@ DiamondMatchingDecision MatchesTritonCompatibleNormDiamondImpl(
 
   HloInstruction* mean_reduce = FollowFirstOperand(
       centring_sub->mutable_operand(1), HloOpcode::kReduce, cc);
-  if (mean_reduce == nullptr || mean_reduce->dimensions().size() != 1 ||
-      mean_reduce->dimensions(0) != last_dim) {
+  if (!is_matching_last_dim_reduction(mean_reduce)) {
     return FusionDecision::Forbid(
         "The centring subtraction is not fed by a last-dimension mean.");
   }

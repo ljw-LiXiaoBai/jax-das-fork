@@ -1241,6 +1241,64 @@ ENTRY main {
               .WithPredicate(HasBlockLevelFusionConfig))));
 }
 
+TEST_F(NormRewriterTritonTest, FusesLayerNormDiamondWithDegenerateDim) {
+  const std::string hlo_string = R"(
+HloModule layer_norm_degen
+add_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT add = f32[] add(arg_0, arg_1)
+}
+ENTRY main {
+  x = bf16[1,8,512]{2,1,0} parameter(0)
+  gamma = bf16[512]{0} parameter(1)
+  beta = bf16[512]{0} parameter(2)
+  xf = f32[1,8,512]{2,1,0} convert(x)
+  xf2d = f32[8,512]{1,0} bitcast(xf)
+  zero = f32[] constant(0)
+  r0 = f32[] constant(0.001953125)
+  r0b = f32[8]{0} broadcast(r0), dimensions={}
+  mean_sum = f32[8]{0} reduce(xf2d, zero), dimensions={1}, to_apply=add_computation
+  mean = f32[8]{0} multiply(mean_sum, r0b)
+  mean_bf = bf16[8]{0} convert(mean)
+  mean_bf_2d = bf16[1,8]{1,0} bitcast(mean_bf)
+  mean_bc_bf = bf16[1,8,512]{2,1,0} broadcast(mean_bf_2d), dimensions={0,1}
+  centred_bf = bf16[1,8,512]{2,1,0} subtract(x, mean_bc_bf)
+  centred = f32[1,8,512]{2,1,0} convert(centred_bf)
+  mean_2d = f32[1,8]{1,0} bitcast(mean)
+  mean_bc = f32[1,8,512]{2,1,0} broadcast(mean_2d), dimensions={0,1}
+  dev = f32[1,8,512]{2,1,0} subtract(xf, mean_bc)
+  sq = f32[1,8,512]{2,1,0} multiply(dev, dev)
+  sq2d = f32[8,512]{1,0} bitcast(sq)
+  var_sum = f32[8]{0} reduce(sq2d, zero), dimensions={1}, to_apply=add_computation
+  var = f32[8]{0} multiply(var_sum, r0b)
+  eps = f32[] constant(1e-5)
+  eps_b = f32[8]{0} broadcast(eps), dimensions={}
+  var_eps = f32[8]{0} add(var, eps_b)
+  rstd = f32[8]{0} rsqrt(var_eps)
+  rstd_bf = bf16[8]{0} convert(rstd)
+  rstd_bf_2d = bf16[1,8]{1,0} bitcast(rstd_bf)
+  rstd_bc_bf = bf16[1,8,512]{2,1,0} broadcast(rstd_bf_2d), dimensions={0,1}
+  rstd_bc = f32[1,8,512]{2,1,0} convert(rstd_bc_bf)
+  normed = f32[1,8,512]{2,1,0} multiply(centred, rstd_bc)
+  gamma_f = f32[512]{0} convert(gamma)
+  gamma_bc = f32[1,8,512]{2,1,0} broadcast(gamma_f), dimensions={2}
+  scaled = f32[1,8,512]{2,1,0} multiply(normed, gamma_bc)
+  beta_f = f32[512]{0} convert(beta)
+  beta_bc = f32[1,8,512]{2,1,0} broadcast(beta_f), dimensions={2}
+  shifted = f32[1,8,512]{2,1,0} add(scaled, beta_bc)
+  ROOT out = bf16[1,8,512]{2,1,0} convert(shifted)
+})";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(norm_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_TRUE(verifier().Run(module.get()).status().ok());
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Convert(
+          m::Fusion(m::Parameter(), m::Parameter(), m::Parameter())
+              .WithPredicate(HasBlockLevelFusionConfig))));
+}
+
 TEST_F(NormRewriterTritonTest, DoesNotFuseRmsNorm) {
   const std::string hlo_string = R"(
 HloModule rms_norm
