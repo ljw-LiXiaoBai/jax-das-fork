@@ -904,6 +904,121 @@ absl::StatusOr<bool> RunOnInstruction(HloInstruction* conv,
   return true;
 }
 
+// Matches a "patchify" forward convolution: the window stride equals the kernel size, there is no padding or dilation, and the convolution is ungrouped.
+bool IsPatchConv(HloInstruction* conv) {
+  if (conv->feature_group_count() != 1 || conv->batch_group_count() != 1) {
+    return false;
+  }
+  const Window& window = conv->window();
+  if (window.dimensions_size() != 2) {
+    return false;
+  }
+  const ConvolutionDimensionNumbers& dims =
+      conv->convolution_dimension_numbers();
+  if (dims.input_spatial_dimensions_size() != 2 ||
+      dims.kernel_spatial_dimensions_size() != 2 ||
+      dims.output_spatial_dimensions_size() != 2) {
+    return false;
+  }
+  // We only implement the NCHW / OIHW / NCHW convention used by the frontend.
+  if (dims.input_batch_dimension() != 0 || dims.input_feature_dimension() != 1 ||
+      dims.input_spatial_dimensions(0) != 2 ||
+      dims.input_spatial_dimensions(1) != 3 ||
+      dims.kernel_output_feature_dimension() != 0 ||
+      dims.kernel_input_feature_dimension() != 1 ||
+      dims.kernel_spatial_dimensions(0) != 2 ||
+      dims.kernel_spatial_dimensions(1) != 3 ||
+      dims.output_batch_dimension() != 0 ||
+      dims.output_feature_dimension() != 1 ||
+      dims.output_spatial_dimensions(0) != 2 ||
+      dims.output_spatial_dimensions(1) != 3) {
+    return false;
+  }
+  for (int i = 0; i < 2; ++i) {
+    const WindowDimension& w = window.dimensions(i);
+    if (w.size() <= 1 || w.stride() != w.size() || w.padding_low() != 0 ||
+        w.padding_high() != 0 || w.window_dilation() != 1 ||
+        w.base_dilation() != 1) {
+      return false;
+    }
+  }
+  const Shape& input = conv->operand(0)->shape();
+  const Shape& output = conv->shape();
+  for (int i = 0; i < 2; ++i) {
+    if (input.dimensions(2 + i) !=
+        output.dimensions(2 + i) * window.dimensions(i).size()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+absl::StatusOr<bool> RewritePatchConvToDot(HloInstruction* conv) {
+  if (!IsPatchConv(conv)) {
+    return false;
+  }
+  const Shape& in_shape = conv->operand(0)->shape();
+  const Shape& filter_shape = conv->operand(1)->shape();
+  const Shape& out_shape = conv->shape();
+  const int64_t n = in_shape.dimensions(0);
+  const int64_t c_in = in_shape.dimensions(1);
+  const int64_t h = in_shape.dimensions(2);
+  const int64_t w = in_shape.dimensions(3);
+  const int64_t o = filter_shape.dimensions(0);
+  const int64_t kh = filter_shape.dimensions(2);
+  const int64_t kw = filter_shape.dimensions(3);
+  const int64_t out_h = out_shape.dimensions(2);
+  const int64_t out_w = out_shape.dimensions(3);
+  if (h != out_h * kh || w != out_w * kw) {
+    return false;
+  }
+
+  const PrimitiveType type = in_shape.element_type();
+  auto shape_of = [&](std::vector<int64_t> dims) {
+    return ShapeUtil::MakeShapeWithDescendingLayout(type, dims);
+  };
+
+  HloComputation* computation = conv->parent();
+  // input (N,C,H,W) -> (N,C,outH,KH,outW,KW) -> (N,outH,outW,C,KH,KW)
+  HloInstruction* input_reshaped = computation->AddInstruction(
+      HloInstruction::CreateReshape(
+          shape_of({n, c_in, out_h, kh, out_w, kw}), conv->mutable_operand(0)));
+  HloInstruction* patches = computation->AddInstruction(
+      HloInstruction::CreateTranspose(shape_of({n, out_h, out_w, c_in, kh, kw}),
+                                      input_reshaped, {0, 2, 4, 1, 3, 5}));
+  const int64_t m = n * out_h * out_w;
+  const int64_t k = c_in * kh * kw;
+  HloInstruction* lhs = computation->AddInstruction(
+      HloInstruction::CreateReshape(shape_of({m, k}), patches));
+
+  // filter (O,C,KH,KW) -> (O,K) -> (K,O)
+  HloInstruction* filter_reshaped = computation->AddInstruction(
+      HloInstruction::CreateReshape(shape_of({o, k}), conv->mutable_operand(1)));
+  HloInstruction* rhs = computation->AddInstruction(
+      HloInstruction::CreateTranspose(shape_of({k, o}), filter_reshaped, {1, 0}));
+
+  DotDimensionNumbers dot_dims;
+  dot_dims.add_lhs_contracting_dimensions(1);
+  dot_dims.add_rhs_contracting_dimensions(0);
+  // On HCU the default fp32 GEMM path uses a reduced-precision (TF32-like) math mode; pin fp32 dots to HIGHEST so the rewrite preserves true fp32 accuracy.
+  PrecisionConfig dot_precision = conv->precision_config();
+  if (type == F32) {
+    dot_precision.clear_operand_precision();
+    dot_precision.add_operand_precision(PrecisionConfig::HIGHEST);
+    dot_precision.add_operand_precision(PrecisionConfig::HIGHEST);
+  }
+  HloInstruction* dot = computation->AddInstruction(
+      HloInstruction::CreateDot(shape_of({m, o}), lhs, rhs, dot_dims,
+                                dot_precision));
+  // (M,O) -> (N,outH,outW,O) -> (N,O,outH,outW)
+  HloInstruction* output_reshaped = computation->AddInstruction(
+      HloInstruction::CreateReshape(shape_of({n, out_h, out_w, o}), dot));
+  HloInstruction* output = computation->AddInstruction(
+      HloInstruction::CreateTranspose(out_shape, output_reshaped, {0, 3, 1, 2}));
+  ABSL_RETURN_IF_ERROR(computation->ReplaceInstruction(conv, output));
+  return true;
+}
+
 // Rewrites the convolutions in the given computation into calls to
 // cudnn/miopen.
 // Returns true if it made any changes.
@@ -919,6 +1034,13 @@ absl::StatusOr<bool> RunOnComputation(HloComputation* computation,
 
   bool changed = false;
   for (HloInstruction* conv : convs) {
+    if (cc.IsRocm() && IsPatchConv(conv)) {
+      ABSL_ASSIGN_OR_RETURN(bool patch_rewritten, RewritePatchConvToDot(conv));
+      if (patch_rewritten) {
+        changed = true;
+        continue;
+      }
+    }
     ABSL_ASSIGN_OR_RETURN(bool result, RunOnInstruction(conv, cc, dnn_version));
     changed |= result;
   }
