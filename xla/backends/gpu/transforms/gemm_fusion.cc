@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2023 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -174,6 +178,7 @@ struct HlosAndRequirements {
   // If we fuse further operations they may have to conform to these
   // requirements.
   DotRequirements requirements;
+  bool preserve_int8_gemm_accumulate_rounding = false;
 };
 
 // Clones the hero kDot operation into the fusion.
@@ -583,6 +588,141 @@ absl::StatusOr<HlosAndRequirements> FuseDotOperand(
                             context.requirements(), builder, fusion_params);
 }
 
+// Recognize right- and left-associative carry plus F32(dot) scale forms; clone the original multiply tree, slices, and carry accesses exactly.
+std::optional<HlosAndRequirements> FuseScaledInt8DotAccumulate(
+    HloInstruction& dot, HloInstruction& fused_dot,
+    const se::GpuComputeCapability& gpu_version, const FusionContext& context,
+    HloComputation::Builder& builder,
+    std::vector<HloInstruction*>& fusion_params) {
+  const auto* rocm = gpu_version.rocm_compute_capability();
+  const Shape& shape = dot.shape();
+  if (rocm == nullptr || rocm->gfx_version() != "gfx936" ||
+      shape.element_type() != S32 || !shape.is_static() ||
+      shape.dimensions().size() != 2 ||
+      dot.operand(0)->shape().element_type() != S8 ||
+      dot.operand(1)->shape().element_type() != S8 ||
+      dot.dot_dimension_numbers().lhs_batch_dimensions_size() != 0) {
+    return std::nullopt;
+  }
+
+  auto pure = [](const HloInstruction& instruction) {
+    return !instruction.HasControlDependencies() &&
+           !instruction.HasSideEffect() && !instruction.has_sharding() &&
+           !instruction.has_frontend_attributes() &&
+           !instruction.has_backend_config();
+  };
+  auto sole_user = [&](HloInstruction& instruction, HloOpcode opcode) {
+    if (instruction.user_count() != 1 ||
+        instruction.users()[0]->opcode() != opcode ||
+        !pure(*instruction.users()[0])) {
+      return static_cast<HloInstruction*>(nullptr);
+    }
+    return instruction.users()[0];
+  };
+
+  HloInstruction* convert = sole_user(dot, HloOpcode::kConvert);
+  if (convert == nullptr ||
+      convert->shape() != ShapeUtil::ChangeElementType(shape, F32)) {
+    return std::nullopt;
+  }
+  HloInstruction* scaled = sole_user(*convert, HloOpcode::kMultiply);
+  if (scaled == nullptr || scaled->shape() != convert->shape()) {
+    return std::nullopt;
+  }
+  HloInstruction* add = sole_user(*scaled, HloOpcode::kAdd);
+  if (add == nullptr || add->shape() != convert->shape()) {
+    return std::nullopt;
+  }
+
+  const int scaled_index = add->operand_index(scaled);
+  HloInstruction* carry = add->mutable_operand(1 - scaled_index);
+  const auto callers = dot.parent()->caller_instructions();
+  if (callers.size() != 1 || callers.front()->opcode() != HloOpcode::kWhile ||
+      callers.front()->while_body() != dot.parent()) {
+    return std::nullopt;
+  }
+  if (carry->opcode() != HloOpcode::kGetTupleElement ||
+      carry->operand(0) != dot.parent()->parameter_instruction(0) ||
+      carry->shape() != add->shape() || carry->user_count() != 1) {
+    return std::nullopt;
+  }
+  const HloInstruction* tuple = dot.parent()->root_instruction();
+  if (tuple->opcode() != HloOpcode::kTuple ||
+      tuple->operand(carry->tuple_index()) != add) {
+    return std::nullopt;
+  }
+
+  const int convert_index = scaled->operand_index(convert);
+  HloInstruction* outer_scale = scaled->mutable_operand(1 - convert_index);
+  if (outer_scale->opcode() != HloOpcode::kMultiply ||
+      outer_scale->shape() != convert->shape() ||
+      outer_scale->user_count() != 1 || !pure(*outer_scale)) {
+    return std::nullopt;
+  }
+  const DimensionOrder& output_order = context.dim_orders().at(&dot);
+  DotRequirements requirements = context.requirements();
+  for (const HloInstruction* instruction : {convert, scaled, add}) {
+    auto propagated = GetOperandDimOrdersAndCombinedReqs(
+        *instruction, output_order, context.dot_properties(), gpu_version,
+        requirements);
+    if (!propagated) {
+      return std::nullopt;
+    }
+    requirements = propagated->requirements;
+  }
+  auto orders = GetOperandDimOrdersAndCombinedReqs(
+      *outer_scale, output_order, context.dot_properties(), gpu_version,
+      requirements);
+  if (!orders) {
+    return std::nullopt;
+  }
+  requirements = orders->requirements;
+  std::array<bool, 2> axes = {};
+  for (const HloInstruction* broadcast : outer_scale->operands()) {
+    if (broadcast->opcode() != HloOpcode::kBroadcast ||
+        broadcast->user_count() != 1 || !pure(*broadcast) ||
+        broadcast->dimensions().size() != 1 ||
+        broadcast->operand(0)->shape().dimensions().size() != 1) {
+      return std::nullopt;
+    }
+    auto propagated = GetOperandDimOrdersAndCombinedReqs(
+        *broadcast, orders->dim_orders.at(broadcast), context.dot_properties(),
+        gpu_version, requirements);
+    if (!propagated) {
+      return std::nullopt;
+    }
+    requirements = propagated->requirements;
+    axes[broadcast->dimensions(0)] = true;
+  }
+  if (!axes[0] || !axes[1]) {
+    return std::nullopt;
+  }
+
+  auto bind = [&](HloInstruction* input) {
+    fusion_params.push_back(input);
+    return builder.AddInstruction(HloInstruction::CreateParameter(
+        fusion_params.size() - 1, input->shape(), "parameter"));
+  };
+  auto clone = [&](const HloInstruction* original,
+                   HloInstruction::InstructionVector operands) {
+    return builder.AddInstruction(
+        original->CloneWithNewOperands(original->shape(), operands));
+  };
+  HloInstruction::InstructionVector scales;
+  for (HloInstruction* broadcast : outer_scale->operands()) {
+    scales.push_back(clone(broadcast, {bind(broadcast->mutable_operand(0))}));
+  }
+  HloInstruction::InstructionVector factors(2);
+  factors[convert_index] = clone(convert, {&fused_dot});
+  factors[1 - convert_index] = clone(outer_scale, std::move(scales));
+  HloInstruction::InstructionVector summands(2);
+  summands[scaled_index] = clone(scaled, std::move(factors));
+  summands[1 - scaled_index] = bind(carry);
+  return HlosAndRequirements{
+      add, clone(add, std::move(summands)), std::move(requirements),
+      /*preserve_int8_gemm_accumulate_rounding=*/true};
+}
+
 // Grows the fusion toward the users.
 //
 // This always succeeds.
@@ -683,6 +823,12 @@ HlosAndRequirements FuseDotOutput(
     std::vector<HloInstruction*>& fusion_params  // append
 ) {
   const auto context = FusionContext::FromDotOutput(dot, requirements);
+  if (dot.opcode() == HloOpcode::kDot) {
+    if (auto accumulated = FuseScaledInt8DotAccumulate(
+            dot, fused_dot, gpu_version, context, builder, fusion_params)) {
+      return *std::move(accumulated);
+    }
+  }
   return FuseTowardUsers(dot, fused_dot, context.dim_orders().at(&dot),
                          gpu_version, context.dot_properties(),
                          context.requirements(), builder, fusion_params);
@@ -701,6 +847,7 @@ struct Fusion {
   // Pointer to the output in the original HLO module that the fusion
   // computation replaces.
   HloInstruction* output = nullptr;
+  bool preserve_int8_gemm_accumulate_rounding = false;
 };
 
 // Some instructions can be codegened by Triton, but we don't allow them in
@@ -1890,6 +2037,8 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateDotFusion(
                     builder, fusion_inputs);
 
   HloInstruction* fusion_output = fused_output_and_reqs.original_hlo;
+  const bool preserve_rounding =
+      fused_output_and_reqs.preserve_int8_gemm_accumulate_rounding;
 
   // We cannot handle int4 parameters if the batch dimension is the minor one.
   // The cost of analysis could be expensive, so we only do it if we have to.
@@ -1923,7 +2072,8 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateDotFusion(
       algorithm == PrecisionConfig::ALG_DOT_TF32_TF32_F32_X3 ||
       algorithm == PrecisionConfig::ALG_DOT_F32_F32_F32 ||
       dot.GetModule()->config().debug_options().xla_gpu_triton_gemm_any()) {
-    return Fusion{std::move(fusion_inputs), builder.Build(), fusion_output};
+    return Fusion{std::move(fusion_inputs), builder.Build(), fusion_output,
+                  preserve_rounding};
   }
 
   bool is_pure_matmul = true;
@@ -1943,7 +2093,8 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateDotFusion(
     return FusionDecision::Forbid("Pure Matmul");
   }
 
-  return Fusion{std::move(fusion_inputs), builder.Build(), fusion_output};
+  return Fusion{std::move(fusion_inputs), builder.Build(), fusion_output,
+                  preserve_rounding};
 }
 
 // Extracts into fused computations parts of HLO graph including dot()
@@ -2002,6 +2153,9 @@ class GemmFusionVisitor : public DfsHloRewriteVisitor {
     FusionBackendConfig& backend_config =
         *gpu_config.mutable_fusion_backend_config();
     backend_config.set_kind(kTritonGemmFusionKind);
+    if (fusion.preserve_int8_gemm_accumulate_rounding) {
+      backend_config.set_preserve_int8_gemm_accumulate_rounding(true);
+    }
     ABSL_RETURN_IF_ERROR(dot_fusion->set_backend_config(gpu_config));
 
     HloInstruction* replacement = dot_fusion;
