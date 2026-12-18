@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -32,6 +36,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -175,6 +180,124 @@ absl::Status ConcatenateFusionKernelEmitter::EmitEntryFunction(
 
   auto workgroup_ids =
       EmitWorkGroupIds(builder, work_dimensions_.num_work_groups);
+
+  // Permute blockIdx.x so heads sharing broadcasted inputs run concurrently in L2.
+  if (backend_kind_ == BackendKind::kGpu &&
+      work_dimensions_.num_work_groups.y == 1 &&
+      work_dimensions_.num_work_groups.z == 1 &&
+      work_dimensions_.num_work_items.y == 1 &&
+      work_dimensions_.num_work_items.z == 1 &&
+      !work_dimensions_.work_tile_size.dimensions.empty()) {
+    const int64_t rank = largest_shape_.dimensions().size();
+    const int64_t elems_per_block =
+        static_cast<int64_t>(work_dimensions_.num_work_items.x) *
+        work_dimensions_.work_tile_size.dimensions.back();
+    int64_t bcast_dim = -1;
+    int64_t total_bcast_bytes = 0;
+    for (const HloInstruction* instr :
+         fusion.fused_instructions_computation()->instructions()) {
+      if (instr->opcode() != HloOpcode::kBroadcast ||
+          instr->shape().dimensions().size() != rank ||
+          instr->dimensions().empty()) {
+        continue;
+      }
+      // Find a broadcasted outer dim whose preserved dims lie strictly inside it.
+      for (int64_t d = 0; d < rank - 1; ++d) {
+        if (largest_shape_.dimensions(d) < 4 ||
+            absl::c_linear_search(instr->dimensions(), d)) {
+          continue;
+        }
+        bool has_inner_preserved = absl::c_any_of(
+            instr->dimensions(), [&](int64_t pd) { return pd > d && pd < rank - 1; });
+        if (has_inner_preserved) {
+          if (bcast_dim < 0 || bcast_dim == d) {
+            bcast_dim = d;
+            total_bcast_bytes += ShapeUtil::ByteSizeOf(instr->operand(0)->shape());
+          }
+          break;
+        }
+      }
+    }
+    // Swizzle when broadcasted working set reaches ~4 MB L2 cache capacity.
+    constexpr int64_t kL2BcastThresholdBytes = 4LL * 1024 * 1024;
+    if (bcast_dim >= 0 && total_bcast_bytes >= kL2BcastThresholdBytes &&
+        elems_per_block > 0) {
+      int64_t outer_elems = 1;
+      for (int64_t d = 0; d < bcast_dim; ++d) {
+        outer_elems *= largest_shape_.dimensions(d);
+      }
+      int64_t h_dim = largest_shape_.dimensions(bcast_dim);
+      int64_t inner_elems = 1;
+      for (int64_t d = bcast_dim + 1; d < rank; ++d) {
+        inner_elems *= largest_shape_.dimensions(d);
+      }
+      if (inner_elems % elems_per_block == 0) {
+        int64_t blocks_per_h = inner_elems / elems_per_block;
+        int64_t total_blocks = outer_elems * h_dim * blocks_per_h;
+        // Group consecutive blocks per head so x/out keep HBM locality while bcast stays in L2.
+        constexpr int64_t kGroupBlocks = 128;
+        if (blocks_per_h >= 2 * kGroupBlocks &&
+            static_cast<int64_t>(work_dimensions_.num_work_groups.x) ==
+                total_blocks) {
+          mlir::Value pid = workgroup_ids[0];
+          mlir::Value c_grp =
+              builder.create<mlir::arith::ConstantIndexOp>(kGroupBlocks);
+          mlir::Value c_h = builder.create<mlir::arith::ConstantIndexOp>(h_dim);
+          mlir::Value c_bph =
+              builder.create<mlir::arith::ConstantIndexOp>(blocks_per_h);
+          mlir::Value rem = pid;
+          mlir::Value b_base;
+          if (outer_elems > 1) {
+            mlir::Value c_hbph =
+                builder.create<mlir::arith::ConstantIndexOp>(h_dim * blocks_per_h);
+            mlir::Value b = builder.create<mlir::arith::DivUIOp>(pid, c_hbph);
+            rem = builder.create<mlir::arith::RemUIOp>(pid, c_hbph);
+            b_base = builder.create<mlir::arith::MulIOp>(b, c_hbph);
+          }
+          // Map (g, h, local_b) -> (h, g * kGroupBlocks + local_b).
+          mlir::Value local_b = builder.create<mlir::arith::RemUIOp>(rem, c_grp);
+          mlir::Value gh = builder.create<mlir::arith::DivUIOp>(rem, c_grp);
+          mlir::Value h = builder.create<mlir::arith::RemUIOp>(gh, c_h);
+          mlir::Value g = builder.create<mlir::arith::DivUIOp>(gh, c_h);
+          mlir::Value sb = builder.create<mlir::arith::AddIOp>(
+              builder.create<mlir::arith::MulIOp>(g, c_grp), local_b);
+          mlir::Value swizzled = builder.create<mlir::arith::AddIOp>(
+              builder.create<mlir::arith::MulIOp>(h, c_bph), sb);
+          const int64_t full_blocks_per_h =
+              (blocks_per_h / kGroupBlocks) * kGroupBlocks;
+          const int64_t tail_blocks = blocks_per_h - full_blocks_per_h;
+          if (tail_blocks > 0) {
+            // Biject trailing partial group across heads to support non-multiple sizes.
+            mlir::Value c_full_total =
+                builder.create<mlir::arith::ConstantIndexOp>(
+                    h_dim * full_blocks_per_h);
+            mlir::Value c_full_bph =
+                builder.create<mlir::arith::ConstantIndexOp>(full_blocks_per_h);
+            mlir::Value c_tail =
+                builder.create<mlir::arith::ConstantIndexOp>(tail_blocks);
+            mlir::Value is_full = builder.create<mlir::arith::CmpIOp>(
+                mlir::arith::CmpIPredicate::ult, rem, c_full_total);
+            mlir::Value t_rem =
+                builder.create<mlir::arith::SubIOp>(rem, c_full_total);
+            mlir::Value t_h =
+                builder.create<mlir::arith::DivUIOp>(t_rem, c_tail);
+            mlir::Value t_local =
+                builder.create<mlir::arith::RemUIOp>(t_rem, c_tail);
+            mlir::Value t_sb =
+                builder.create<mlir::arith::AddIOp>(c_full_bph, t_local);
+            mlir::Value swizzled_tail = builder.create<mlir::arith::AddIOp>(
+                builder.create<mlir::arith::MulIOp>(t_h, c_bph), t_sb);
+            swizzled = builder.create<mlir::arith::SelectOp>(
+                is_full, swizzled, swizzled_tail);
+          }
+          if (outer_elems > 1) {
+            swizzled = builder.create<mlir::arith::AddIOp>(b_base, swizzled);
+          }
+          workgroup_ids[0] = swizzled;
+        }
+      }
+    }
+  }
 
   int num_inputs = fusion.fused_instructions_computation()->num_parameters();
   llvm::SmallVector<mlir::Value> input_tensors(
