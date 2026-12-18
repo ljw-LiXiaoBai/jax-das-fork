@@ -19,9 +19,6 @@ limitations under the License.
 
 #include "xla/backends/gpu/transforms/algebraic_simplifier.h"
 
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -30,6 +27,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_replace.h"
@@ -41,7 +40,10 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
+#include "xla/hlo/transforms/simplifiers/float_normalization.h"
+#include "xla/hlo/transforms/simplifiers/simplify_fp_conversions.h"
 #include "xla/literal_util.h"
+#include "xla/service/float_support.h"
 #include "xla/service/hlo_verifier.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -708,12 +710,76 @@ TEST(GpuRegularScatterTest, PreservesInitialOperandAndAllUpdates) {
   }
 }
 
+TEST(GpuRegularScatterTest, PreservesOrderedRoundingForAllSupportedTypes) {
+  for (const auto& [type, name] :
+       std::vector<std::pair<PrimitiveType, std::string>>{
+           {F16, "f16"}, {BF16, "bf16"}, {F32, "f32"}}) {
+    for (int64_t group : {2, 3, 4, 8, 16}) {
+      for (int pattern = 0; pattern < 3; ++pattern) {
+        auto module = RegularScatterModule(group, name);
+        ASSERT_TRUE(module.ok()) << module.status();
+        auto init_f32 = LiteralUtil::CreateFull<float>({3, 5}, 0.5f);
+        auto updates_f32 =
+            LiteralUtil::CreateFull<float>({3 * group, 1, 5}, 0.0f);
+        const float large = type == F32 ? 1.0e8f : 2048.0f;
+        const float values[] = {large, 1.0f,  -large, 1.0f,
+                                0.25f, -0.0f, 0.0001f};
+        for (int64_t i = 0; i < updates_f32.element_count(); ++i) {
+          updates_f32.data<float>()[i] =
+              pattern == 0 ? values[(i / 5 + i % 5) % 7] : -0.0f;
+        }
+        if (pattern != 0) {
+          for (int64_t i = 0; i < init_f32.element_count(); ++i) {
+            init_f32.data<float>()[i] =
+                pattern == 2 && i % 2 == 0 ? -0.0f : 0.0f;
+          }
+        }
+        auto init = init_f32.Convert(type);
+        auto updates = updates_f32.Convert(type);
+        ASSERT_TRUE(init.ok());
+        ASSERT_TRUE(updates.ok());
+        HloEvaluator before_evaluator;
+        auto before = before_evaluator.Evaluate(**module, {&*init, &*updates});
+        ASSERT_TRUE(before.ok()) << before.status();
+        if (pattern != 0) {
+          auto* comp = (*module)->entry_computation();
+          auto* constant = comp->AddInstruction(
+              HloInstruction::CreateConstant(init->Clone()));
+          ASSERT_TRUE(comp->parameter_instruction(0)
+                          ->ReplaceAllUsesWith(constant)
+                          .ok());
+        }
+        GpuAlgebraicSimplifier pass(
+            AlgebraicSimplifierOptions{},
+            se::GpuComputeCapability{se::RocmComputeCapability{"gfx936"}});
+        auto changed = pass.Run(module->get());
+        ASSERT_TRUE(changed.ok()) << changed.status();
+        EXPECT_TRUE(*changed);
+        ASSERT_TRUE(pass.Run(module->get()).ok());
+        ASSERT_TRUE(HloVerifier(false, false).Run(module->get()).ok());
+        if (type == BF16) {
+          FloatSupport support(BF16);
+          ASSERT_TRUE(FloatNormalization(&support).Run(module->get()).ok());
+          ASSERT_TRUE(SimplifyFPConversions().Run(module->get()).ok());
+          ASSERT_TRUE(HloVerifier(false, false).Run(module->get()).ok());
+        }
+        HloEvaluator after_evaluator;
+        auto after = after_evaluator.Evaluate(**module, {&*init, &*updates});
+        ASSERT_TRUE(after.ok()) << after.status();
+        EXPECT_EQ(before->ToProto().SerializeAsString(),
+                  after->ToProto().SerializeAsString())
+            << name << " group=" << group << " pattern=" << pattern;
+      }
+    }
+  }
+}
+
 TEST(GpuRegularScatterTest, RetainsFallbackForUnprovenInputs) {
   for (int variant = 0; variant < 9; ++variant) {
     const int64_t group = variant == 0 ? 17 : 4;
     auto module = RegularScatterModule(group,
-                                       variant == 1   ? "f16"
-                                       : variant == 2 ? "bf16"
+                                       variant == 1   ? "f64"
+                                       : variant == 2 ? "s32"
                                                       : "f32",
                                        variant == 3   ? "parameter"
                                        : variant == 4 ? "irregular"

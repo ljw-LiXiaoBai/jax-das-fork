@@ -64,10 +64,7 @@ bool IsZeroInitial(const HloInstruction* value) {
     value = value->operand(0);
   }
   const auto* constant = DynCast<HloConstantInstruction>(value);
-  if (constant == nullptr || value->shape().element_type() != F32) return false;
-  const auto values = constant->literal().data<float>();
-  return std::all_of(values.begin(), values.end(),
-                     [](float v) { return v == 0.0f; });
+  return constant != nullptr && constant->literal().IsAllFloat(0.0f);
 }
 
 // A bounded, input-independent integer expression can be checked exactly at compile time.
@@ -132,7 +129,10 @@ std::optional<Literal> EvaluateSmallStaticIndices(HloInstruction* indices) {
 std::optional<int64_t> ConsecutiveScatterGroupSize(
     HloScatterInstruction* scatter) {
   if (scatter->scatter_operand_count() != 1 ||
-      scatter->shape().element_type() != F32 || scatter->shape().is_dynamic() ||
+      (scatter->shape().element_type() != F32 &&
+       scatter->shape().element_type() != F16 &&
+       scatter->shape().element_type() != BF16) ||
+      scatter->shape().is_dynamic() ||
       !scatter->control_predecessors().empty() ||
       !scatter->control_successors().empty()) {
     return std::nullopt;
@@ -267,12 +267,14 @@ absl::Status GpuAlgebraicSimplifierVisitor::HandleScatter(HloInstruction* hlo) {
     return AlgebraicSimplifierVisitor::HandleScatter(hlo);
   }
   const Shape& output = scatter->shape();
+  const PrimitiveType element_type = output.element_type();
   std::vector<int64_t> grouped_dims{output.dimensions(0), *group_size};
   grouped_dims.insert(grouped_dims.end(), output.dimensions().begin() + 1,
                       output.dimensions().end());
-  HloInstruction* grouped = scatter->AddInstruction(
-      HloInstruction::CreateReshape(ShapeUtil::MakeShape(F32, grouped_dims),
-                                    scatter->scatter_updates()[0]));
+  HloInstruction* grouped =
+      scatter->AddInstruction(HloInstruction::CreateReshape(
+          ShapeUtil::MakeShape(element_type, grouped_dims),
+          scatter->scatter_updates()[0]));
   HloInstruction* result = scatter->scatter_operands()[0];
   // Preserve a valid sequential scatter update order, including the initial operand.
   for (int64_t i = 0; i < *group_size; ++i) {
@@ -283,26 +285,44 @@ absl::Status GpuAlgebraicSimplifierVisitor::HandleScatter(HloInstruction* hlo) {
     limits[1] = i + 1;
     std::vector<int64_t> slice_dims = grouped_dims;
     slice_dims[1] = 1;
-    HloInstruction* slice = scatter->AddInstruction(
-        HloInstruction::CreateSlice(ShapeUtil::MakeShape(F32, slice_dims),
-                                    grouped, starts, limits, strides));
+    HloInstruction* slice = scatter->AddInstruction(HloInstruction::CreateSlice(
+        ShapeUtil::MakeShape(element_type, slice_dims), grouped, starts, limits,
+        strides));
     HloInstruction* update =
         scatter->AddInstruction(HloInstruction::CreateReshape(output, slice));
-    result = scatter->AddInstruction(
-        HloInstruction::CreateBinary(output, HloOpcode::kAdd, result, update));
+    if (element_type == BF16) {
+      // FloatNormalization promotes BF16 adds to F32.
+      const Shape wide_shape = ShapeUtil::ChangeElementType(output, F32);
+      HloInstruction* lhs = scatter->AddInstruction(
+          HloInstruction::CreateConvert(wide_shape, result));
+      HloInstruction* rhs = scatter->AddInstruction(
+          HloInstruction::CreateConvert(wide_shape, update));
+      HloInstruction* sum = scatter->AddInstruction(
+          HloInstruction::CreateBinary(wide_shape, HloOpcode::kAdd, lhs, rhs));
+      HloInstruction* rounded = scatter->AddInstruction(
+          HloInstruction::CreateReducePrecision(wide_shape, sum,
+                                                /*exponent_bits=*/8,
+                                                /*mantissa_bits=*/7));
+      result = scatter->AddInstruction(
+          HloInstruction::CreateConvert(output, rounded));
+    } else {
+      result = scatter->AddInstruction(HloInstruction::CreateBinary(
+          output, HloOpcode::kAdd, result, update));
+    }
   }
   if (IsZeroInitial(scatter->scatter_operands()[0])) {
     // Later simplification may remove the initial +0 addition.
     HloInstruction* zero = scatter->AddInstruction(
-        HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(0.0f)));
+        HloInstruction::CreateConstant(LiteralUtil::CreateR0(element_type, 0)));
     zero = scatter->AddInstruction(
         HloInstruction::CreateBroadcast(output, zero, {}));
-    Shape bits_shape = ShapeUtil::ChangeElementType(output, S32);
+    const PrimitiveType bits_type = element_type == F32 ? S32 : S16;
+    Shape bits_shape = ShapeUtil::ChangeElementType(output, bits_type);
     HloInstruction* bits = scatter->AddInstruction(
         HloInstruction::CreateBitcastConvert(bits_shape, result));
-    HloInstruction* mask =
-        scatter->AddInstruction(HloInstruction::CreateConstant(
-            LiteralUtil::CreateR0<int32_t>(0x7fffffff)));
+    HloInstruction* mask = scatter->AddInstruction(
+        HloInstruction::CreateConstant(LiteralUtil::CreateR0(
+            bits_type, element_type == F32 ? 0x7fffffff : 0x7fff)));
     mask = scatter->AddInstruction(
         HloInstruction::CreateBroadcast(bits_shape, mask, {}));
     bits = scatter->AddInstruction(
