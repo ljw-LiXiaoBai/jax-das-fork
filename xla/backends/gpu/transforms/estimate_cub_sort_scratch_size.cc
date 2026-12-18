@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2026 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -75,16 +79,20 @@ absl::Status EstimateCubSortScratchSize::RunOnSortInstruction(
   ABSL_ASSIGN_OR_RETURN(SortOptions sort_options,
                    custom_call->backend_config<SortOptions>());
 
-  // Determine FFI handler target name.
+  int64_t num_items = Product(key_shape.dimensions());
+  int64_t batch_size = num_items / key_shape.dimensions().back();
+
+  // Single-segment ROCm sorts only enqueue device work.
   absl::string_view ffi_target =
       is_pairs ? kCubDeviceRadixSortPairsTarget : kCubDeviceRadixSortKeysTarget;
+  if (platform_name_ == "ROCM" && batch_size == 1) {
+    ffi_target = is_pairs ? kCubDeviceRadixSortPairsSingleSegmentTarget
+                          : kCubDeviceRadixSortKeysSingleSegmentTarget;
+  }
 
   // Look up the registered FFI handler.
   ABSL_ASSIGN_OR_RETURN(ffi::HandlerRegistration registration,
                    ffi::FindHandler(ffi_target, platform_name_));
-
-  int64_t num_items = Product(key_shape.dimensions());
-  int64_t batch_size = num_items / key_shape.dimensions().back();
 
   ffi::CallFrameBuilder::AttributesBuilder attrs;
   attrs.Insert("descending", false);

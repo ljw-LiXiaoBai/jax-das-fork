@@ -342,8 +342,8 @@ __device__ SmallTopKResult SelectFiniteTopK(T* data, int n, T* values,
 }
 #endif
 
-// One wave selects a short row; separate waves in a block are independent.
-template <size_t K, int ItemsPerLane, typename T>
+// A wave or subgroup selects a short row; row groups are independent.
+template <size_t K, int ItemsPerLane, int RowWidth = 64, typename T>
 __device__ __forceinline__ void SelectShortRow(T* data, int n, T* output,
                                                uint32_t* output_indices,
                                                int k) {
@@ -353,7 +353,7 @@ __device__ __forceinline__ void SelectShortRow(T* data, int n, T* output,
   uint64_t items[ItemsPerLane];
 #pragma unroll
   for (int j = 0; j < ItemsPerLane; ++j) {
-    uint32_t index = lane + 64 * j;
+    uint32_t index = lane + RowWidth * j;
     uint64_t item = 0;
     if (index < n) {
       uint32_t ordered;
@@ -387,7 +387,7 @@ __device__ __forceinline__ void SelectShortRow(T* data, int n, T* output,
       winner = winner > items[j] ? winner : items[j];
     }
 #pragma unroll
-    for (int offset = 32; offset > 0; offset /= 2) {
+    for (int offset = RowWidth / 2; offset > 0; offset /= 2) {
       uint64_t other = GpuShuffle<ShflType::kXor>(winner, offset);
       winner = winner > other ? winner : other;
     }
@@ -471,6 +471,15 @@ __device__ __forceinline__ void SelectCompactShortRow(T* data, int n, T* output,
 template <size_t K, typename KT>
 __launch_bounds__(256) __global__
     void RunShort(KT* data, int n, KT* result, uint32_t* result_idxs, int k) {
+  if constexpr (std::is_same_v<KT, float>) {
+    if (n <= 128) {
+      if (n <= 64)
+        SelectShortRow<K, 4, 16>(data, n, result, result_idxs, k);
+      else
+        SelectShortRow<K, 8, 16>(data, n, result, result_idxs, k);
+      return;
+    }
+  }
   if constexpr (std::is_same_v<KT, xla::half> ||
                 std::is_same_v<KT, xla::bfloat16>) {
     if (n <= 128) {

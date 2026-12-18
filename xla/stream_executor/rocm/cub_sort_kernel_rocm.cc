@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2026 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -330,6 +334,65 @@ XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(), "xla.gpu.ext.cub_sort_pairs",
                           /* .prepare = */ nullptr,
                           /* .initialize = */ nullptr,
                           /* .execute = */ kCubSortPairsExecute});
+
+// A single-segment sort uses no host offsets, allocations or synchronization in Execute.
+absl::Status CubSortKeysSingleSegmentExecute(
+    ffi::AnyBuffer keys, ffi::Result<ffi::AnyBuffer> keys_out,
+    ffi::Result<ffi::BufferR1<xla::U8>> scratch, bool descending,
+    int64_t batch_size, hipStream_t stream) {
+  if (batch_size != 1) {
+    return absl::InvalidArgumentError("Single-segment sort requires batch_size=1");
+  }
+  return CubSortKeysExecute(keys, keys_out, scratch, descending, batch_size,
+                            stream);
+}
+
+absl::Status CubSortPairsSingleSegmentExecute(
+    ffi::AnyBuffer keys, ffi::AnyBuffer values,
+    ffi::Result<ffi::AnyBuffer> keys_out,
+    ffi::Result<ffi::AnyBuffer> values_out,
+    ffi::Result<ffi::BufferR1<xla::U8>> scratch, bool descending,
+    int64_t batch_size, hipStream_t stream) {
+  if (batch_size != 1) {
+    return absl::InvalidArgumentError("Single-segment sort requires batch_size=1");
+  }
+  return CubSortPairsExecute(keys, values, keys_out, values_out, scratch,
+                             descending, batch_size, stream);
+}
+
+XLA_FFI_DEFINE_HANDLER(
+    kCubSortKeysSingleSegmentExecute, CubSortKeysSingleSegmentExecute,
+    ffi::Ffi::Bind()
+        .Arg<ffi::AnyBuffer>()
+        .Ret<ffi::AnyBuffer>()
+        .Ret<ffi::BufferR1<xla::U8>>()
+        .Attr<bool>("descending")
+        .Attr<int64_t>("batch_size")
+        .Ctx<ffi::PlatformStream<hipStream_t>>(),
+    {ffi::Traits::kCmdBufferCompatible});
+
+XLA_FFI_DEFINE_HANDLER(
+    kCubSortPairsSingleSegmentExecute, CubSortPairsSingleSegmentExecute,
+    ffi::Ffi::Bind()
+        .Arg<ffi::AnyBuffer>()
+        .Arg<ffi::AnyBuffer>()
+        .Ret<ffi::AnyBuffer>()
+        .Ret<ffi::AnyBuffer>()
+        .Ret<ffi::BufferR1<xla::U8>>()
+        .Attr<bool>("descending")
+        .Attr<int64_t>("batch_size")
+        .Ctx<ffi::PlatformStream<hipStream_t>>(),
+    {ffi::Traits::kCmdBufferCompatible});
+
+XLA_FFI_REGISTER_HANDLER(
+    ffi::GetXlaFfiApi(), "xla.gpu.ext.cub_sort_keys_single_segment", "ROCM",
+    {/*instantiate=*/kCubSortKeysInstantiate, /*prepare=*/nullptr,
+     /*initialize=*/nullptr, /*execute=*/kCubSortKeysSingleSegmentExecute});
+
+XLA_FFI_REGISTER_HANDLER(
+    ffi::GetXlaFfiApi(), "xla.gpu.ext.cub_sort_pairs_single_segment", "ROCM",
+    {/*instantiate=*/kCubSortPairsInstantiate, /*prepare=*/nullptr,
+     /*initialize=*/nullptr, /*execute=*/kCubSortPairsSingleSegmentExecute});
 
 }  // namespace
 }  // namespace rocm

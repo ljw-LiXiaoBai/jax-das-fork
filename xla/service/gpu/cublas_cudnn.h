@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2021 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -273,6 +277,12 @@ inline constexpr absl::string_view kCubDeviceRadixSortPairsTarget =
     "xla.gpu.ext.cub_sort_pairs";
 inline constexpr absl::string_view kCubDeviceRadixSortKeysTarget =
     "xla.gpu.ext.cub_sort_keys";
+
+// ROCm single-segment sorts do not copy host offsets and can be captured in command buffers.
+inline constexpr absl::string_view kCubDeviceRadixSortPairsSingleSegmentTarget =
+    "xla.gpu.ext.cub_sort_pairs_single_segment";
+inline constexpr absl::string_view kCubDeviceRadixSortKeysSingleSegmentTarget =
+    "xla.gpu.ext.cub_sort_keys_single_segment";
 
 bool IsCubDeviceRadixSortNoScratchSize(const HloInstruction& hlo);
 

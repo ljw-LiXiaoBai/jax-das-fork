@@ -161,9 +161,10 @@ absl::StatusOr<CustomKernel> GetTypedTopK(std::string name, size_t num_elements,
       ABSL_ASSIGN_OR_RETURN(se::KernelLoaderSpec spec,
                             GetShortTopKKernel<T>(k, platform->id()));
       spec.set_kernel_args_packing(CreateTopKArgsPacking(num_elements, k));
-      // Half-width keys include a short ordinal in one 32-bit register.
+      // Sixteen lanes per row amortize each wave over four short rows.
       const bool compact =
-          (std::is_same_v<T, half> || std::is_same_v<T, bfloat16>) &&
+          (std::is_same_v<T, half> || std::is_same_v<T, bfloat16> ||
+           std::is_same_v<T, float>) &&
           num_elements <= 128;
       size_t threads_per_row = compact ? 16 : 64;
       size_t rows_per_block =

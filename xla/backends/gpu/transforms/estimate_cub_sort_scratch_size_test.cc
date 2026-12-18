@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2026 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -37,9 +41,19 @@ class EstimateCubSortScratchSizeTest
     ASSERT_OK_AND_ASSIGN(test_platform_, PlatformUtil::GetPlatform("gpu"));
   }
 
-  void RunAndCheck(absl::string_view hlo, absl::string_view expected) {
+  void RunAndCheck(absl::string_view hlo, absl::string_view expected,
+                   bool single_segment = false) {
+    std::string checks(expected);
+    if (single_segment && GetTestPlatform()->Name() == "ROCM") {
+      for (const char* target : {"cub_sort_keys", "cub_sort_pairs"}) {
+        const auto pos = checks.find(target);
+        if (pos != std::string::npos) {
+          checks.insert(pos + std::string(target).size(), "_single_segment");
+        }
+      }
+    }
     RunAndFilecheckHloRewrite(
-        hlo, EstimateCubSortScratchSize(GetTestPlatform()->Name()), expected);
+        hlo, EstimateCubSortScratchSize(GetTestPlatform()->Name()), checks);
   }
 
   const stream_executor::Platform* GetTestPlatform() const {
@@ -66,7 +80,7 @@ TEST_F(EstimateCubSortScratchSizeTest, U32_F32) {
     // CHECK: custom-call
     // CHECK-SAME: custom_call_target="xla.gpu.ext.cub_sort_pairs"
     // CHECK-SAME: api_version=API_VERSION_TYPED_FFI
-  )");
+  )", /*single_segment=*/true);
 }
 
 TEST_F(EstimateCubSortScratchSizeTest, F32) {
@@ -84,7 +98,7 @@ TEST_F(EstimateCubSortScratchSizeTest, F32) {
     // CHECK: custom-call
     // CHECK-SAME: custom_call_target="xla.gpu.ext.cub_sort_keys"
     // CHECK-SAME: api_version=API_VERSION_TYPED_FFI
-  )");
+  )", /*single_segment=*/true);
 }
 
 TEST_F(EstimateCubSortScratchSizeTest, S32_S32) {
@@ -103,7 +117,7 @@ TEST_F(EstimateCubSortScratchSizeTest, S32_S32) {
     // CHECK: custom-call
     // CHECK-SAME: custom_call_target="xla.gpu.ext.cub_sort_pairs"
     // CHECK-SAME: api_version=API_VERSION_TYPED_FFI
-  )");
+  )", /*single_segment=*/true);
 }
 
 TEST_F(EstimateCubSortScratchSizeTest, F32_Descending) {
@@ -121,7 +135,7 @@ TEST_F(EstimateCubSortScratchSizeTest, F32_Descending) {
     // CHECK: custom-call
     // CHECK-SAME: custom_call_target="xla.gpu.ext.cub_sort_keys"
     // CHECK-SAME: backend_config={descending = true, batch_size = 1 : i64}
-  )");
+  )", /*single_segment=*/true);
 }
 
 TEST_F(EstimateCubSortScratchSizeTest, F32_Rank3) {
