@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -440,7 +444,7 @@ int64_t GetDistanceErr(NativeT expected, NativeT actual) {
                 std::is_same_v<NativeT, xla::complex128>) {
     return std::max(
         CalculateDistanceInFloats(expected.real(), actual.real()),
-        CalculateDistanceInFloats(expected.imag(), expected.imag()));
+        CalculateDistanceInFloats(expected.imag(), actual.imag()));
   } else {
     return CalculateDistanceInFloats(expected, actual);
   }
@@ -826,6 +830,9 @@ void ExhaustiveOpTestBase<T, N>::ExpectNear(
     PrintMismatch(&mismatches, [mismatch] { return mismatch; });
     EXPECT_NEAR_FAIL_OR_CONTINUE();
   }
+  ::testing::Test::RecordProperty("inputs", std::to_string(result_arr.size()));
+  ::testing::Test::RecordProperty("exempt", std::to_string(skipped));
+  ::testing::Test::RecordProperty("mismatches", std::to_string(mismatches));
   EXPECT_EQ(mismatches, 0);
 
   if (should_dump_values_) {

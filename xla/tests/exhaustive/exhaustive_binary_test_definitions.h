@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2024 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,7 +21,6 @@ limitations under the License.
 #define XLA_TESTS_EXHAUSTIVE_EXHAUSTIVE_BINARY_TEST_DEFINITIONS_H_
 
 #include <array>    // IWYU pragma: keep, exhaustive_binary_test_definitions.inc
-#include <bit>      // IWYU pragma: keep, exhaustive_binary_test_definitions.inc
 #include <cstdint>  // IWYU pragma: keep, exhaustive_binary_test_definitions.inc
 #include <ios>      // IWYU pragma: keep, exhaustive_binary_test_definitions.inc
 #include <tuple>    // IWYU pragma: keep, exhaustive_binary_test_definitions.inc
@@ -26,6 +29,7 @@ limitations under the License.
 #include "absl/log/check.h"  // IWYU pragma: keep, exhaustive_binary_test_definitions.inc
 #include "absl/log/log.h"  // IWYU pragma: keep, exhaustive_binary_test_definitions.inc
 #include "absl/types/span.h"  // IWYU pragma: keep, exhaustive_binary_test_definitions.inc
+#include "xla/bit_cast.h"  // IWYU pragma: keep, exhaustive_binary_test_definitions.inc
 #include "xla/literal.h"  // IWYU pragma: keep, exhaustive_binary_test_definitions.inc
 #include "xla/tests/exhaustive/exhaustive_op_test.h"  // IWYU pragma: keep, exhaustive_binary_test_definitions.inc
 #include "xla/types.h"  // IWYU pragma: keep, exhaustive_binary_test_definitions.inc

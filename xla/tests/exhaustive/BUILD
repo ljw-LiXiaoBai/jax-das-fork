@@ -1,4 +1,5 @@
 # Copyright 2026 The OpenXLA Authors. All Rights Reserved.
+# Modified by Hygon Information Technology Co., Ltd., 2026.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -134,12 +135,12 @@ exhaustive_xla_test(
     backend_tags = {
         gpu: ["notsan"]
         for gpu in GPU_BACKENDS
-        if gpu != "nvgpu_any" and gpu != "amdgpu_any"
+        if gpu != "nvgpu_any"
     },
     backends = ["cpu"] + [
         gpu
         for gpu in GPU_BACKENDS
-        if gpu != "nvgpu_any" and gpu != "amdgpu_any"
+        if gpu != "nvgpu_any"
     ],
     # Partition goal is to get under ~5 minute execution time without needlessly
     # reserving hardware for each shard.
@@ -200,7 +201,7 @@ xla_test(
     backends = ["cpu"] + [
         gpu
         for gpu in GPU_BACKENDS
-        if gpu != "nvgpu_any" and gpu != "amdgpu_any"
+        if gpu != "nvgpu_any"
     ],
     shard_count = 50,
     tags = [
@@ -244,12 +245,12 @@ exhaustive_xla_test(
     backend_tags = {
         gpu: ["notsan"]
         for gpu in GPU_BACKENDS
-        if gpu != "nvgpu_any" and gpu != "amdgpu_any"
+        if gpu != "nvgpu_any"
     },
     backends = ["cpu"] + [
         gpu
         for gpu in GPU_BACKENDS
-        if gpu != "nvgpu_any" and gpu != "amdgpu_any"
+        if gpu != "nvgpu_any"
     ],
     # Partition goal is to get under ~5 minute execution time without needlessly
     # reserving hardware for each shard.
@@ -277,6 +278,7 @@ exhaustive_xla_test(
         ":exhaustive_binary_test_textual_hdrs",
         ":exhaustive_op_test_utils",
         ":exhaustive_test_main",
+        "//xla:bit_cast",
         "//xla:literal",
         "//xla:types",
         "//xla/hlo/builder:xla_builder",

@@ -19,6 +19,10 @@ common:hcu --config=hcu_base
 common:hcu --copt=-DXLA_ROCM_ENABLE_HCU=1
 common:hcu --repo_env=HCU_ENABLED=1
 
+# Exhaustive tests use implicit typename with Clang in C++17 mode. Keep host
+# reference computations free of fast math and implicit FMA contraction.
+build:hcu --per_file_copt=xla/tests/exhaustive/.*[.]cc@-Wno-c++20-extensions,-fno-fast-math,-ffp-contract=off
+
 # host ISA for Highway AVX-512
 common:hcu --copt=-DHWY_COMPILE_ONLY_STATIC
 common:hcu --copt=-DHWY_DISABLED_TARGETS=(HWY_AVX3|HWY_AVX3_DL|HWY_AVX3_ZEN4|HWY_AVX3_SPR|HWY_AVX10_2)
