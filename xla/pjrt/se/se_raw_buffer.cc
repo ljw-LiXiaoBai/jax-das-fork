@@ -117,14 +117,22 @@ absl::StatusOr<PjRtDeviceEventRef>
 PjRtStreamExecutorRawBuffer::CopyRawHostToDeviceAndReturnEvent(
     const void* src, int64_t offset, int64_t transfer_size,
     PjRtDeviceEventRefVector dependencies) {
-  se::Stream* stream = local_device_->host_to_device_stream();
+  // Only complete, independent writes to a ready allocation may bypass
+  // normal transfer scheduling. Keep the original event and source lifetime.
+  const bool small_write =
+      transfer_size > 0 && transfer_size <= 64 && offset == 0 &&
+      transfer_size == buffer_size_ && dependencies.empty() &&
+      device_buffer_.IsConcrete() && !client_->IsOnCpu(memory_space_) &&
+      local_device_->small_write_stream() != nullptr;
+  se::Stream* stream = small_write ? local_device_->small_write_stream()
+                                   : local_device_->host_to_device_stream();
   auto device_event =
       BufferSequencingEvent::Create(client_->async_work_runner());
   device_event.AndThen([device_buffer = device_buffer_]() {});
 
   auto run_transfer = [client = client_, device_event,
                        local_device = local_device_, stream, src, offset,
-                       transfer_size, buf = tsl::FormRef(this),
+                       transfer_size, small_write, buf = tsl::FormRef(this),
                        dependencies = dependencies]() mutable {
     absl::Status dep_status = GetErrors(dependencies);
     if (!dep_status.ok()) {
@@ -138,7 +146,11 @@ PjRtStreamExecutorRawBuffer::CopyRawHostToDeviceAndReturnEvent(
     }
     std::shared_ptr<void> staging_buffer;
     auto status = [&]() -> absl::Status {
-      ABSL_RETURN_IF_ERROR(client->WaitForAllocation(stream, *buf));
+      // With kComputeSynchronized, new memory is already safe to use
+      // on this device's compute stream.
+      if (!small_write || stream != local_device->compute_stream()) {
+        ABSL_RETURN_IF_ERROR(client->WaitForAllocation(stream, *buf));
+      }
       if (transfer_size > 0) {
         if (client->ShouldStageHostToDeviceTransfers(src, transfer_size)) {
           if (client->GetHostMemoryAllocator() == nullptr) {
@@ -156,7 +168,11 @@ PjRtStreamExecutorRawBuffer::CopyRawHostToDeviceAndReturnEvent(
             tsl::profiler::TraceMe trace("H2D Copy To Staging Buffer");
             std::memcpy(staging_buffer.get(), src, transfer_size);
           };
-          ABSL_RETURN_IF_ERROR(stream->DoHostCallback(copy_to_staging_buffer));
+          if (small_write) {
+            copy_to_staging_buffer();
+          } else {
+            ABSL_RETURN_IF_ERROR(stream->DoHostCallback(copy_to_staging_buffer));
+          }
           ABSL_RETURN_IF_ERROR(
               stream->Memcpy(&sub_buffer, staging_buffer.get(), transfer_size));
         } else {
@@ -179,8 +195,12 @@ PjRtStreamExecutorRawBuffer::CopyRawHostToDeviceAndReturnEvent(
         .IgnoreError();  // The returned device event carries the status.
   };
 
-  ExecuteWhenReady(dependencies, client_->async_work_runner(),
-                   std::move(run_transfer));
+  if (small_write) {
+    local_device_->SubmitSmallWrite(std::move(run_transfer));
+  } else {
+    ExecuteWhenReady(dependencies, client_->async_work_runner(),
+                     std::move(run_transfer));
+  }
 
   return PjRtDeviceEventRef(std::move(device_event));
 }

@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2022 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,6 +22,7 @@ limitations under the License.
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -1486,6 +1491,67 @@ TEST(PjRtCpuClientTest, CopyToMemorySpaceWithCustomLayout) {
     EXPECT_EQ(*received_literal, literal);
   }
 }
+
+#if TENSORFLOW_USE_ROCM
+TEST(StreamExecutorGpuClientTest, SmallHostWritesRespectStreamOrder) {
+  constexpr char kFlag[] = "XLA_PJRT_ROCM_COMPUTE_EVENTS";
+  const char* value = std::getenv(kFlag);
+  const bool had_flag = value != nullptr;
+  const std::string saved = value ? value : "";
+  absl::Cleanup restore = [&] {
+    if (had_flag) {
+      tsl::setenv(kFlag, saved.c_str(), 1);
+    } else {
+      tsl::unsetenv(kFlag);
+    }
+  };
+  for (auto [enabled, async_dispatch] :
+       {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
+    tsl::setenv(kFlag, enabled ? "1" : "0", 1);
+    auto options = GetTestGpuClientOptions();
+    options.use_async_dispatch = async_dispatch;
+    ASSERT_OK_AND_ASSIGN(auto client, GetStreamExecutorGpuClient(options));
+    auto* device = client->addressable_devices().front();
+    ASSERT_OK_AND_ASSIGN(auto* memory, device->default_memory_space());
+    auto* raw_client = absl::down_cast<PjRtStreamExecutorRawClient*>(
+        absl::down_cast<CommonPjRtClient*>(client.get())->raw_client());
+    ASSERT_OK_AND_ASSIGN(auto* state, raw_client->GetLocalDeviceState(
+                                          device->local_device_id()));
+    se::Stream* small = state->small_write_stream();
+    ASSERT_EQ(small != nullptr, enabled);
+    if (enabled) {
+      EXPECT_EQ(small == state->compute_stream(), !async_dispatch);
+      EXPECT_NE(small, state->host_to_device_stream());
+    }
+    for (int count : {1, 16, 17}) {
+      std::vector<std::unique_ptr<PjRtBuffer>> pending;
+      for (int i = 0; i < 32; ++i) {
+        std::vector<int32_t> src(count, i);
+        ASSERT_OK_AND_ASSIGN(
+            auto buffer,
+            client->BufferFromHostBuffer(
+                src.data(), S32, {count}, std::nullopt,
+                PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+                /*on_done_with_host_buffer=*/nullptr, memory,
+                /*device_layout=*/nullptr));
+        pending.push_back(std::move(buffer));
+      }
+      for (int i = 31; i >= 0; --i) {
+        ASSERT_OK_AND_ASSIGN(auto info,
+                             GetDefinitionStreamInfo(pending[i].get()));
+        auto* expected = enabled && count <= 16
+                             ? small
+                             : state->host_to_device_stream();
+        EXPECT_EQ(info.stream, reinterpret_cast<intptr_t>(
+                                   expected->platform_specific_handle().stream));
+        ASSERT_OK_AND_ASSIGN(auto literal, pending[i]->ToLiteral().Await());
+        EXPECT_THAT(literal->data<int32_t>(),
+                    ElementsAreArray(std::vector<int32_t>(count, i)));
+      }
+    }
+  }
+}
+#endif  // TENSORFLOW_USE_ROCM
 
 TEST(StreamExecutorGpuClientTest, ShouldStageHostToDeviceTransfersSetToTrue) {
   GpuClientOptions options_staging = GetTestGpuClientOptions();

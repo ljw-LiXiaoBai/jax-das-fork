@@ -121,6 +121,36 @@ class LocalDeviceState::RocmCallbackDispatch
   std::map<uint64_t, BufferSequencingEventRef> pending_;
 };
 
+struct LocalDeviceState::CallbackWorkers {
+  explicit CallbackWorkers(const tsl::ThreadOptions& options)
+      : callbacks(tsl::Env::Default(), options, "py_xla_callback") {}
+
+  WorkerThread callbacks;
+  // Keep blocking waits off the normal callback thread. It can hold work
+  // required to unblock the compute stream.
+  std::unique_ptr<WorkerThread> compute_waiter;
+  std::unique_ptr<se::Stream> copy_stream;
+  std::unique_ptr<WorkerThread> copy_submitter;
+};
+
+se::Stream* LocalDeviceState::small_write_stream() const {
+  if (!callbacks_->compute_waiter) return nullptr;
+  if (callbacks_->copy_stream) return callbacks_->copy_stream.get();
+  return compute_stream();
+}
+
+void LocalDeviceState::SubmitSmallWrite(absl::AnyInvocable<void() &&> fn) {
+  if (callbacks_->copy_submitter) {
+    callbacks_->copy_submitter->Schedule(std::move(fn));
+  } else {
+    std::move(fn)();
+  }
+}
+
+void LocalDeviceState::DrainSmallWrites() {
+  if (callbacks_->copy_submitter) callbacks_->copy_submitter->Drain();
+}
+
 LocalDeviceState::LocalDeviceState(se::StreamExecutor* executor,
                                    LocalClient* client,
                                    AllocationModel allocation_model,
@@ -221,13 +251,28 @@ LocalDeviceState::LocalDeviceState(se::StreamExecutor* executor,
     async_dispatch_thread_ = std::make_unique<WorkerThread>(
         tsl::Env::Default(), thread_options, "py_xla_dispatch");
   }
-  callback_thread_ = std::make_unique<WorkerThread>(
-      tsl::Env::Default(), thread_options, "py_xla_callback");
+  callbacks_ = std::make_unique<CallbackWorkers>(thread_options);
+  bool use_compute_events = false;
+  if (use_callback_stream && allocation_model_ == kComputeSynchronized &&
+      is_rocm_ &&
+      tsl::ReadBoolFromEnvVar("XLA_PJRT_ROCM_COMPUTE_EVENTS", false,
+                              &use_compute_events).ok() &&
+      use_compute_events) {
+    callbacks_->compute_waiter = std::make_unique<WorkerThread>(
+        tsl::Env::Default(), thread_options, "py_xla_compute_events");
+  }
+  // Keep the dispatch queue free to process other work. The execution
+  // worker may be waiting for this copy to publish its event.
+  if (callbacks_->compute_waiter && async_dispatch_thread_) {
+    callbacks_->copy_stream = create_stream("Small host writes");
+    callbacks_->copy_submitter = std::make_unique<WorkerThread>(
+        tsl::Env::Default(), thread_options, "py_xla_copy_submit");
+  }
   cleanup_thread_ = std::make_unique<WorkerThread>(
       tsl::Env::Default(), thread_options, "py_xla_cleanup");
   if (is_rocm_) {
     rocm_callback_dispatch_ =
-        std::make_shared<RocmCallbackDispatch>(callback_thread_.get());
+        std::make_shared<RocmCallbackDispatch>(&callbacks_->callbacks);
     std::string mode;
     const absl::Status mode_status =
         tsl::ReadStringFromEnvVar("XLA_ROCM_COMPLETION_MODE", "p1", &mode);
@@ -236,7 +281,7 @@ LocalDeviceState::LocalDeviceState(se::StreamExecutor* executor,
         p1 || (mode_status.ok() && absl::EqualsIgnoreCase(mode, "p0"));
     if (p1) {
       completion_poller_ = std::make_unique<RocmEventCompletionPoller>(
-          executor_, callback_thread_.get(), thread_options);
+          executor_, &callbacks_->callbacks, thread_options);
     }
     if (!reuse_definition_event_ &&
         (!mode_status.ok() || !absl::EqualsIgnoreCase(mode, "legacy"))) {
@@ -247,11 +292,12 @@ LocalDeviceState::LocalDeviceState(se::StreamExecutor* executor,
 }
 
 LocalDeviceState::~LocalDeviceState() {
+  DrainSmallWrites();
   absl::Status status = SynchronizeAllActivity();
   execute_thread_.reset();
   async_dispatch_thread_.reset();
   const auto stop_workers = [this] {
-    callback_thread_.reset();
+    callbacks_.reset();
     cleanup_thread_.reset();
   };
   // A scheduling thread could have submitted work during the first sync.
@@ -265,7 +311,14 @@ LocalDeviceState::~LocalDeviceState() {
     rocm_callback_dispatch_->Detach(drained);
     stop_workers();
   } else {
-    callback_thread_->Drain();
+    // Drain the compute-event and callback workers before touching
+    // compute_events_. After SynchronizeAllActivity() above, all GPU host
+    // callbacks have been invoked, but the closures they scheduled (e.g. the
+    // AndThen that pops compute_events_) may still be queued. compute_events_
+    // is declared after callbacks_ in the class, so destroying it first would
+    // race with those closures.
+    if (callbacks_->compute_waiter) callbacks_->compute_waiter->Drain();
+    callbacks_->callbacks.Drain();
   }
   if (!status.ok()) {
     LOG(ERROR) << "Error when closing device: " << status;
@@ -284,6 +337,9 @@ LocalDeviceState::~LocalDeviceState() {
     if (callback_stream_map_.has_value()) {
       callback_stream_map_.reset();
     }
+  }
+  if (!is_rocm_) {
+    callbacks_->copy_stream.reset();
   }
   host_to_device_stream_.reset();
   compute_stream_.reset();
@@ -382,13 +438,13 @@ absl::Status LocalDeviceState::ThenExecuteCallbackOnEvent(
   }
   if (error_cb) {
     error_cb = [cb = std::move(error_cb),
-                worker = callback_thread_.get()](absl::Status status) mutable {
+                worker = &callbacks_->callbacks](absl::Status status) mutable {
       worker->Schedule(
           [cb = std::move(cb), status]() mutable { std::move(cb)(status); });
     };
   }
   return stream->DoHostCallback(
-      [worker = callback_thread_.get(),
+      [worker = &callbacks_->callbacks,
        callback{std::move(callback)}]() mutable {
         worker->Schedule(std::move(callback));
       },
@@ -571,8 +627,8 @@ absl::Status LocalDeviceState::RecordEventAndNotify(
       }
     }
     // Other backends may also invoke error_cb for a failed registration.
-    callback_thread_->Schedule([complete = std::move(complete),
-                                status]() mutable { complete(status); });
+    callbacks_->callbacks.Schedule([complete = std::move(complete),
+                                    status]() mutable { complete(status); });
   }
   return status;
 }

@@ -324,6 +324,9 @@ PjRtStreamExecutorRawClient::~PjRtStreamExecutorRawClient() {
   for (const auto& local_device_state : local_device_states_) {
     if (local_device_state != nullptr &&
         local_device_state->async_dispatch_thread() != nullptr) {
+      // Copy submissions use the raw client while it is still alive. A
+      // dispatch may depend on a write, so leave both workers active.
+      local_device_state->DrainSmallWrites();
       local_device_state->async_dispatch_thread()->Drain();
     }
   }

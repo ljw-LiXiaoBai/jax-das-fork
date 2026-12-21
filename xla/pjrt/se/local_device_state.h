@@ -138,6 +138,15 @@ class LocalDeviceState {
 
   AllocationModel allocation_model() const { return allocation_model_; }
 
+  // Returns nullptr when the small write path is disabled. With asynchronous
+  // dispatch, the copy can run ahead on a separate stream.
+  se::Stream* small_write_stream() const;
+
+  // Submit independent small writes separately from asynchronous execution.
+  // A launch can block on the write's sequencing event.
+  void SubmitSmallWrite(absl::AnyInvocable<void() &&> fn);
+  void DrainSmallWrites();
+
   EventPool& event_pool() { return event_pool_; }
 
   se::Stream* compute_stream() const { return compute_stream_.get(); }
@@ -317,7 +326,8 @@ class LocalDeviceState {
   // different thread to the execute thread because we acquire the compute
   // semaphore during calls to Execute but release it from a callback and if
   // they are the same thread we might deadlock.
-  std::unique_ptr<WorkerThread> callback_thread_;
+  struct CallbackWorkers;
+  std::unique_ptr<CallbackWorkers> callbacks_;
   std::shared_ptr<RocmCallbackDispatch> rocm_callback_dispatch_;
   // Keep record and admission ordered for concurrent producers on one stream.
   std::mutex completion_submit_mu_;
