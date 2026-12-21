@@ -211,7 +211,173 @@ ENTRY main {
       }
     }
   }
+}
 
+TEST_P(ConvertTritonGemmConfigTest, ScalarNormEpilogueKeepsReductionTile) {
+  constexpr absl::string_view hlo = R"(
+HloModule scalar_epilogue
+
+add {
+  left = f32[] parameter(0)
+  right = f32[] parameter(1)
+  ROOT sum = f32[] add(left, right)
+}
+
+norm {
+  x = f32[1024] parameter(0)
+  zero = f32[] constant(0)
+  total = f32[] reduce(x, zero), dimensions={0}, to_apply=add
+  ROOT result = f32[] sqrt(total)
+}
+
+scale {
+  bound = f32[] parameter(0)
+  n = f32[] parameter(1)
+  eps = f32[] constant(1e-5)
+  den = f32[] add(n, eps)
+  ratio = f32[] divide(bound, den)
+  one = f32[] constant(1)
+  limit = f32[] minimum(ratio, one)
+  ROOT out = f16[] convert(limit)
+}
+
+apply {
+  g = f16[512,4096] parameter(0)
+  coeff = f16[] parameter(1)
+  factor = f16[512,4096] broadcast(coeff), dimensions={}
+  ROOT y = f16[512,4096] multiply(g, factor)
+}
+
+ENTRY main {
+  x = f32[1024] parameter(0)
+  g = f16[512,4096] parameter(1)
+  b = f32[] parameter(2)
+  n = f32[] fusion(x), kind=kCustom, calls=norm,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"num_warps":"4",
+        "output_tiles":[{"sizes":[]}]}}}
+  coeff = f16[] fusion(b, n), kind=kLoop, calls=scale
+  ROOT y = f16[512,4096] fusion(g, coeff), kind=kLoop, calls=apply
+})";
+  auto module = ParseAndReturnVerifiedModule(hlo).value();
+  auto device = TestGpuDeviceInfo::AMDMI210DeviceInfo();
+  auto run = [&](HloModule* m) {
+    return ConvertTritonGemmConfig(device, &mlir_context_).Run(m);
+  };
+
+  EXPECT_THAT(ConvertTritonGemmConfig(device_description_, &mlir_context_)
+                  .Run(module.get()),
+              IsOkAndHolds(false));
+  EXPECT_THAT(run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(run(module.get()), IsOkAndHolds(false));
+  EXPECT_OK(verifier().Run(module.get()).status());
+  auto* root = module->entry_computation()->root_instruction();
+  EXPECT_EQ(root->fusion_kind(), HloInstruction::FusionKind::kCustom);
+  EXPECT_EQ(root->fused_expression_root()->opcode(), HloOpcode::kSelect);
+  EXPECT_EQ(root->operand(1)->fusion_kind(), HloInstruction::FusionKind::kCustom);
+  EXPECT_THAT(module->ToString(), ::testing::HasSubstr("reduce("));
+  EXPECT_THAT(module->ToString(), ::testing::HasSubstr("divide("));
+
+  std::string partial(hlo);
+  for (size_t pos = 0; (pos = partial.find("4096", pos)) != std::string::npos;
+       pos += 4) {
+    partial.replace(pos, 4, "2051");
+  }
+  auto tail = ParseAndReturnVerifiedModule(partial).value();
+  EXPECT_THAT(run(tail.get()), IsOkAndHolds(true));
+  EXPECT_EQ(tail->entry_computation()->root_instruction()->fusion_kind(),
+            HloInstruction::FusionKind::kLoop);
+  EXPECT_OK(verifier().Run(tail.get()).status());
+
+  std::string shared(hlo);
+  shared.replace(shared.find("ROOT y = f16[512,4096] fusion"), 5, "");
+  shared.insert(shared.rfind('}'),
+                "  ROOT t = (f32[], f16[512,4096]) tuple(n, y)\n");
+  auto extra = ParseAndReturnVerifiedModule(shared).value();
+  EXPECT_THAT(run(extra.get()), IsOkAndHolds(false));
+}
+
+TEST_P(ConvertTritonGemmConfigTest, PackOnlyFullBf16Vectors) {
+  constexpr absl::string_view hlo = R"(
+HloModule scalar_epilogue
+
+add {
+  left = f32[] parameter(0)
+  right = f32[] parameter(1)
+  ROOT sum = f32[] add(left, right)
+}
+
+norm {
+  x = f32[1024] parameter(0)
+  zero = f32[] constant(0)
+  total = f32[] reduce(x, zero), dimensions={0}, to_apply=add
+  ROOT result = f32[] sqrt(total)
+}
+
+scale {
+  bound = f32[] parameter(0)
+  n = f32[] parameter(1)
+  eps = f32[] constant(1e-5)
+  den = f32[] add(n, eps)
+  ratio = f32[] divide(bound, den)
+  one = f32[] constant(1)
+  ROOT limit = f32[] minimum(ratio, one)
+}
+
+apply {
+  g = bf16[512,4096] parameter(0)
+  coeff = f32[] parameter(1)
+  wide = f32[512,4096] convert(g)
+  factor = f32[512,4096] broadcast(coeff), dimensions={}
+  product = f32[512,4096] multiply(wide, factor)
+  ROOT y = bf16[512,4096] convert(product)
+}
+
+ENTRY main {
+  x = f32[1024] parameter(0)
+  g = bf16[512,4096] parameter(1)
+  b = f32[] parameter(2)
+  n = f32[] fusion(x), kind=kCustom, calls=norm,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"num_warps":"4",
+        "output_tiles":[{"sizes":[]}]}}}
+  coeff = f32[] fusion(b, n), kind=kLoop, calls=scale
+  ROOT y = bf16[512,4096] fusion(g, coeff), kind=kLoop, calls=apply
+})";
+  auto device = TestGpuDeviceInfo::AMDMI210DeviceInfo();
+  auto check = [&](const std::string& text, bool expect_packed) {
+    auto module = ParseAndReturnVerifiedModule(text).value();
+    ConvertTritonGemmConfig pass(device, &mlir_context_);
+    EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(true));
+    EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(false));
+    EXPECT_OK(verifier().Run(module.get()).status());
+    const auto* root = module->entry_computation()->root_instruction();
+    EXPECT_EQ(root->shape().element_type(), BF16);
+    if (expect_packed) {
+      ASSERT_EQ(root->opcode(), HloOpcode::kBitcast);
+      const auto* packed = root->operand(0);
+      ASSERT_EQ(packed->opcode(), HloOpcode::kFusion);
+      EXPECT_EQ(packed->fusion_kind(), HloInstruction::FusionKind::kLoop);
+      EXPECT_EQ(packed->shape().element_type(), U32);
+      EXPECT_EQ(packed->shape().dimensions(0), 512 * 2048);
+      EXPECT_EQ(packed->operand(0)->opcode(), HloOpcode::kBitcast);
+      EXPECT_EQ(packed->fused_expression_root()->opcode(), HloOpcode::kOr);
+    } else {
+      EXPECT_EQ(root->opcode(), HloOpcode::kFusion);
+    }
+  };
+  check(std::string(hlo), true);
+  for (const char* size : {"512,4095", "4,256"}) {
+    std::string variant(hlo);
+    for (auto pos = variant.find("512,4096"); pos != std::string::npos;
+         pos = variant.find("512,4096", pos)) {
+      variant.replace(pos, 8, size);
+    }
+    check(variant, false);
+  }
+  std::string reversed(hlo);
+  reversed.replace(reversed.find("wide, factor"), 12, "factor, wide");
+  check(reversed, false);
 }
 
 #if !defined(_WIN32)

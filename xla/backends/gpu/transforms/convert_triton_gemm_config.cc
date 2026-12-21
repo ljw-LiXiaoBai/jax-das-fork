@@ -55,9 +55,11 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/hlo/utils/hlo_traversal.h"
+#include "xla/literal_util.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/decision.h"
 #include "xla/service/gpu/backend_configs.pb.h"
@@ -67,6 +69,7 @@ limitations under the License.
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/instruction_fusion.h"
 #include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/tools/hlo_decomposer.h"
 #include "xla/util.h"
@@ -435,6 +438,199 @@ absl::StatusOr<bool> FuseGatedDot(HloInstruction* op,
   return true;
 }
 
+// Give the native loop emitter four 32-bit words per lane instead of four
+// BF16 values. The outer bitcasts only change the buffer view. Keep both
+// conversions and the operand order of the original FP32 multiply so that
+// NaNs and rounding behave exactly as in the native scalar loop.
+absl::Status PackBf16Scale(HloInstruction* loop, HloInstruction* source,
+                           HloInstruction* scale) {
+  using I = HloInstruction;
+  auto* parent = loop->parent();
+  const int64_t pairs = ShapeUtil::ElementsIn(loop->shape()) / 2;
+  const Shape word = ShapeUtil::MakeShape(U32, {pairs});
+  const Shape half = ShapeUtil::MakeShape(U16, {pairs});
+  const Shape bf = ShapeUtil::MakeShape(BF16, {pairs});
+  const Shape fp = ShapeUtil::MakeShape(F32, {pairs});
+  auto* raw = parent->AddInstruction(I::CreateBitcast(word, source));
+  HloComputation::Builder body("packed_scale");
+  auto add = [&](std::unique_ptr<I> inst) {
+    return body.AddInstruction(std::move(inst));
+  };
+  auto* values = add(I::CreateParameter(0, word, "values"));
+  auto* coeff = add(I::CreateParameter(1, scale->shape(), "coeff"));
+  auto* scalar = add(I::CreateBroadcast(fp, coeff, {}));
+  auto* bits = add(I::CreateConstant(LiteralUtil::CreateR0<uint32_t>(16)));
+  auto* shift = add(I::CreateBroadcast(word, bits, {}));
+  auto scale_half = [&](I* v) {
+    auto* truncated = add(I::CreateConvert(half, v));
+    auto* x = add(I::CreateBitcastConvert(bf, truncated));
+    auto* wide = add(I::CreateConvert(fp, x));
+    auto* y = add(I::CreateBinary(fp, HloOpcode::kMultiply, wide, scalar));
+    auto* narrow = add(I::CreateConvert(bf, y));
+    auto* converted = add(I::CreateBitcastConvert(half, narrow));
+    return add(I::CreateConvert(word, converted));
+  };
+  auto* lo = scale_half(values);
+  auto* hi = scale_half(
+      add(I::CreateBinary(word, HloOpcode::kShiftRightLogical, values, shift)));
+  auto* shifted = add(I::CreateBinary(word, HloOpcode::kShiftLeft, hi, shift));
+  auto* root = add(I::CreateBinary(word, HloOpcode::kOr, lo, shifted));
+  auto* comp = parent->parent()->AddEmbeddedComputation(body.Build(root));
+  auto* packed = parent->AddInstruction(
+      I::CreateFusion(word, I::FusionKind::kLoop, {raw, scale}, comp));
+  packed->set_metadata(loop->metadata());
+  auto* result = parent->AddInstruction(I::CreateBitcast(loop->shape(), packed));
+  return parent->ReplaceInstruction(loop, result);
+}
+
+// A scalar coefficient can be produced by the same tile that reduces the
+// norm. Wait until the reduction has a Triton configuration. Doing this in
+// priority fusion can turn the reduction into a sequential loop instead.
+absl::StatusOr<bool> FuseNormScale(HloInstruction* loop,
+                                   const se::DeviceDescription& device) {
+  using Kind = HloInstruction::FusionKind;
+  // Visit the consumer in postorder. A rewrite can remove both the norm
+  // and this loop, so neither should be visited after the replacement.
+  if (loop->opcode() != HloOpcode::kFusion ||
+      loop->fusion_kind() != Kind::kLoop || loop->operand_count() != 2 ||
+      !loop->shape().IsArray() || loop->shape().dimensions().empty() ||
+      !loop->shape().is_static()) {
+    return false;
+  }
+  auto* scale = loop->mutable_operand(
+      ShapeUtil::IsScalar(loop->operand(0)->shape()) ? 0 : 1);
+  if (scale->opcode() != HloOpcode::kFusion ||
+      scale->fusion_kind() != Kind::kLoop ||
+      !ShapeUtil::IsScalar(scale->shape()) || scale->operand_count() != 2 ||
+      scale->user_count() != 1 || scale->HasControlDependencies() ||
+      scale->HasSideEffect() || scale->IsRoot()) {
+    return false;
+  }
+  const auto* clip = scale->fused_expression_root();
+  if (clip->opcode() == HloOpcode::kConvert) clip = clip->operand(0);
+  if (clip->opcode() != HloOpcode::kMinimum ||
+      clip->operand(1)->opcode() != HloOpcode::kConstant ||
+      clip->operand(0)->opcode() != HloOpcode::kDivide) {
+    return false;
+  }
+  const auto* ratio = clip->operand(0);
+  const auto* denom = ratio->operand(1);
+  if (ratio->shape().element_type() != F32 ||
+      ratio->operand(0)->opcode() != HloOpcode::kParameter ||
+      denom->opcode() != HloOpcode::kAdd ||
+      denom->operand(1)->opcode() != HloOpcode::kConstant ||
+      denom->operand(0)->opcode() != HloOpcode::kParameter) {
+    return false;
+  }
+
+  auto* norm = scale->mutable_operand(denom->operand(0)->parameter_number());
+  if (norm->opcode() != HloOpcode::kFusion ||
+      norm->fusion_kind() != Kind::kCustom || norm->user_count() != 1 ||
+      norm->IsRoot() || norm->HasControlDependencies() || norm->HasSideEffect() ||
+      !ShapeUtil::IsScalar(norm->shape()) ||
+      norm->fused_expression_root()->opcode() != HloOpcode::kSqrt ||
+      norm->fused_expression_root()->operand(0)->opcode() != HloOpcode::kReduce) {
+    return false;
+  }
+  const auto& shape = loop->shape();
+  auto type = shape.element_type();
+  if (type != F16 && type != BF16 && type != F32) return false;
+  auto* mul = loop->fused_expression_root();
+  if (mul->opcode() == HloOpcode::kConvert) mul = mul->mutable_operand(0);
+  if (mul->opcode() != HloOpcode::kMultiply) return false;
+  auto* input = mul->mutable_operand(0);
+  auto* factor = mul->mutable_operand(1);
+  if (input->opcode() == HloOpcode::kBroadcast) std::swap(input, factor);
+  if (input->opcode() == HloOpcode::kConvert) input = input->mutable_operand(0);
+  if (input->opcode() != HloOpcode::kParameter || input->shape() != shape ||
+      factor->opcode() != HloOpcode::kBroadcast ||
+      factor->operand(0)->opcode() != HloOpcode::kParameter ||
+      loop->operand(factor->operand(0)->parameter_number()) != scale) {
+    return false;
+  }
+
+  ABSL_ASSIGN_OR_RETURN(auto config, norm->backend_config<GpuBackendConfig>());
+  ABSL_ASSIGN_OR_RETURN(auto epilogue, scale->backend_config<GpuBackendConfig>());
+  const auto& backend = config.fusion_backend_config();
+  const auto& tile = backend.block_level_fusion_config();
+  if (backend.kind() != kTritonFusionKind || tile.output_tiles_size() != 1 ||
+      tile.output_tiles(0).sizes_size() != 0 || tile.num_warps() <= 0 ||
+      config.operation_queue_id() != epilogue.operation_queue_id() ||
+      !IsTritonSupportedComputation(*scale->fused_instructions_computation(),
+                                    device.gpu_compute_capability())) {
+    return false;
+  }
+  // Preserve the reduction's grouping and the order of all scalar operations.
+  *epilogue.mutable_fusion_backend_config() = backend;
+  ABSL_RETURN_IF_ERROR(scale->set_backend_config(epilogue));
+  scale->set_fusion_kind(Kind::kCustom);
+  scale->MergeFusionInstruction(norm);
+  ABSL_RETURN_IF_ERROR(scale->parent()->RemoveInstruction(norm));
+
+  // Pack only dense, complete vectors with enough work to fill the device.
+  // Keep scheduled, sharded and non-default memory layouts unchanged.
+  if (type == BF16 && shape.has_layout() && shape.layout().tiles_size() == 0 &&
+      shape.layout().memory_space() == 0 &&
+      shape.layout().element_size_in_bits() == 0 &&
+      shape.dimensions_minor(0) % 8 == 0 && !loop->has_sharding() &&
+      !loop->HasControlDependencies() && !loop->HasSideEffect() &&
+      mul->shape().element_type() == F32 &&
+      mul->operand(0)->opcode() == HloOpcode::kConvert &&
+      mul->operand(0)->operand(0) == input && mul->operand(1) == factor &&
+      loop->fused_expression_root()->opcode() == HloOpcode::kConvert &&
+      ShapeUtil::ElementsIn(shape) >=
+          8LL * device.threads_per_core_limit() * device.core_count()) {
+    ABSL_ASSIGN_OR_RETURN(auto output, loop->backend_config<GpuBackendConfig>());
+    if (output.operation_queue_id() == 0 &&
+        !output.force_earliest_schedule()) {
+      auto* source = loop->mutable_operand(input->parameter_number());
+      ABSL_RETURN_IF_ERROR(PackBf16Scale(loop, source, scale));
+    }
+    return true;
+  }
+
+  // Vectorize contiguous half-precision scaling using 16 bytes per lane.
+  // Leave widening multiplies and partial tiles with the native emitter.
+  constexpr int kWarps = 4;
+  const int64_t lanes = kWarps * device.threads_per_warp();
+  const int64_t width = lanes * 8;
+  if (type != F16 || mul != loop->fused_expression_root() ||
+      input != mul->operand(0) || lanes <= 0 ||
+      lanes > device.threads_per_block_limit() || !shape.has_layout() ||
+      shape.dimensions_minor(0) % width != 0 ||
+      ShapeUtil::ElementsIn(shape) / width < device.core_count() ||
+      !IsTritonSupportedComputation(*loop->fused_instructions_computation(),
+                                    device.gpu_compute_capability())) {
+    return true;
+  }
+  ABSL_ASSIGN_OR_RETURN(auto output, loop->backend_config<GpuBackendConfig>());
+  auto* fusion = output.mutable_fusion_backend_config();
+  fusion->set_kind(kTritonFusionKind);
+  auto* block = fusion->mutable_block_level_fusion_config();
+  block->Clear();
+  auto* sizes = block->add_output_tiles();
+  for (int i = 0; i < shape.dimensions().size(); ++i) {
+    sizes->add_sizes(i == shape.layout().minor_to_major(0) ? width : 1);
+  }
+  block->set_num_warps(kWarps);
+  block->set_num_stages(1);
+  block->set_num_ctas(1);
+  // When both operands are NaNs, the native half multiply retains the input
+  // payload. Quiet the input explicitly to avoid backend operand reordering.
+  auto* body = loop->fused_instructions_computation();
+  Shape pred = shape;
+  pred.set_element_type(PRED);
+  auto* nan = body->AddInstruction(HloInstruction::CreateCompare(
+      pred, input, input, Comparison::Direction::kNe));
+  auto* quiet = body->AddInstruction(
+      HloInstruction::CreateBinary(shape, HloOpcode::kAdd, input, input));
+  body->set_root_instruction(body->AddInstruction(HloInstruction::CreateTernary(
+      shape, HloOpcode::kSelect, nan, quiet, mul)));
+  ABSL_RETURN_IF_ERROR(loop->set_backend_config(output));
+  loop->set_fusion_kind(Kind::kCustom);
+  return true;
+}
+
 }  // namespace
 
 absl::StatusOr<bool> FuseRegularRowsInSelectedTritonGemm(
@@ -464,6 +660,13 @@ absl::StatusOr<bool> ConvertTritonGemmConfig::RunImpl(
     ConvertTritonGemmConfigVisitor visitor(mlir_context_, device_description_);
     ABSL_RETURN_IF_ERROR(computation->Accept(&visitor));
     changed |= visitor.changed();
+    if (device_description_.gpu_compute_capability().IsRocm()) {
+      for (auto* instruction : computation->MakeInstructionPostOrder()) {
+        ABSL_ASSIGN_OR_RETURN(bool fused,
+                              FuseNormScale(instruction, device_description_));
+        changed |= fused;
+      }
+    }
     const char* flag = std::getenv("XLA_HCU_ENABLE_GATED_DOT_FUSION");
     if (flag && absl::string_view(flag) == "1" &&
         device_description_.gpu_compute_capability().IsRocm()) {

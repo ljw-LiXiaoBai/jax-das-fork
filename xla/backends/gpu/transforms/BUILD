@@ -4364,6 +4364,7 @@ cc_library(
     srcs = ["convert_triton_gemm_config.cc"],
     hdrs = ["convert_triton_gemm_config.h"],
     deps = [
+        "//xla:literal_util",
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
