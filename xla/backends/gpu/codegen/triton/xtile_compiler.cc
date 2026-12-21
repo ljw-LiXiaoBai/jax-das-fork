@@ -391,7 +391,9 @@ absl::StatusOr<TritonKernelSource> CreateTritonModule(
   const DebugOptions& debug_options =
       fusion.GetModule()->config().debug_options();
   bool use_experimental_tiling =
-      debug_options.xla_gpu_experimental_enable_tiling_propagation() ||
+      (debug_options.xla_gpu_experimental_enable_tiling_propagation() &&
+       !fusion.frontend_attributes().map().contains(
+           "xla_gpu.row_norm_partial_tree")) ||
       IsAllGatherFusion(fusion);
   bool enable_same_shape_multi_output_fusion =
       debug_options
@@ -487,6 +489,13 @@ absl::StatusOr<TritonKernelSource> CreateTritonModule(
   VLOG(3) << fusion.fused_instructions_computation()->ToString(
       HloPrintOptions::ShortParsable());
 
+  const auto& row_tree_metadata = fusion.frontend_attributes().map();
+  if (auto row_tree = row_tree_metadata.find("xla_gpu.row_norm_partial_tree");
+      row_tree != row_tree_metadata.end()) {
+    triton_module->getOperation()->setAttr(
+        "xla_gpu.row_norm_partial_tree",
+        mlir::StringAttr::get(&mlir_context, row_tree->second));
+  }
   TritonKernelSource kernel_source(std::move(triton_module));
   kernel_source.set_error_context_provider([&fusion]() -> std::string {
     return absl::StrCat(

@@ -19,7 +19,10 @@ limitations under the License.
 
 #include "xla/backends/gpu/transforms/softmax_rewriter_triton.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -36,6 +39,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/literal_util.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/transforms/reduction_dimension_grouper.h"
 #include "xla/backends/gpu/transforms/reduction_splitter.h"
@@ -987,6 +991,168 @@ absl::StatusOr<bool> SoftmaxRewriterTriton::RunImpl(
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   ABSL_RETURN_IF_ERROR(EnsureTritonSupportsComputeCapability(
       device_info_.gpu_compute_capability()));
+
+  const auto* rocm =
+      device_info_.gpu_compute_capability().rocm_compute_capability();
+  // Use the device reduction rewriter to derive legal partitions. Preserve
+  // a real HLO expression for every partial, even if the subsequent Triton
+  // pass cannot combine the row loads.
+  // ReplayRowReduction maps each partial to a 64-lane wave. The largest
+  // configuration uses eight waves per workgroup.
+  if (enable_softmax_rewriter_ && rocm &&
+      device_info_.threads_per_warp() == 64 &&
+      device_info_.threads_per_block_limit() >= 8 * 64) {
+    for (auto* comp : module->MakeNonfusionComputations(execution_threads)) {
+      for (auto* sum : comp->MakeInstructionPostOrder()) {
+        if (sum->opcode() != HloOpcode::kReduce || sum->operand_count() != 2 ||
+            !sum->shape().IsArray() || sum->shape().dimensions().size() != 1 ||
+            sum->dimensions().size() != 1 || sum->dimensions().front() != 1 ||
+            sum->to_apply()->root_instruction()->opcode() != HloOpcode::kAdd ||
+            !sum->operand(1)->IsConstant() ||
+            !sum->operand(1)->literal().IsAllFloat(0.f))
+          continue;
+        auto* exp = sum->mutable_operand(0);
+        if (sum->shape().element_type() != F32) continue;
+        if (exp->opcode() == HloOpcode::kConvert) exp = exp->mutable_operand(0);
+        if (exp->opcode() != HloOpcode::kExp) continue;
+        auto* sub = exp->mutable_operand(0);
+        if (sub->opcode() != HloOpcode::kSubtract) continue;
+        auto* x = sub->mutable_operand(0);
+        const Shape& shape = x->shape();
+        if (!shape.IsArray() || !shape.is_static() || !shape.has_layout() ||
+            !shape.layout().tiles().empty() || shape.dimensions().size() != 2 ||
+            shape.layout().minor_to_major(0) != 1 ||
+            (shape.element_type() != F16 && shape.element_type() != F32) ||
+            shape.dimensions(0) < device_info_.core_count())
+          continue;
+        auto* broad = sub->mutable_operand(1);
+        if (broad->opcode() != HloOpcode::kBroadcast ||
+            broad->dimensions().size() != 1 || broad->dimensions().front() != 0)
+          continue;
+        auto* mx = broad->mutable_operand(0);
+        if (mx->opcode() != HloOpcode::kReduce || mx->operand_count() != 2 ||
+            mx->operand(0) != x || mx->dimensions().size() != 1 ||
+            mx->dimensions().front() != 1 || !mx->operand(1)->IsConstant() ||
+            !mx->operand(1)->literal().IsAllFloat(
+                -std::numeric_limits<float>::infinity()) ||
+            mx->shape().dimensions() != sum->shape().dimensions() ||
+            mx->to_apply()->root_instruction()->opcode() != HloOpcode::kMaximum)
+          continue;
+        const int64_t rows = x->shape().dimensions(0);
+        const int64_t width = x->shape().dimensions(1);
+        if (width <= 32768 || width > 65536 ||
+            sum->operand(0)->shape().element_type() != F32 ||
+            mx->user_count() != 1 || broad->user_count() != 1 ||
+            exp->user_count() != 1)
+          continue;
+        const Shape row = ShapeUtil::MakeShape(F32, {rows});
+        auto* sr_init = sum->mutable_operand(1);
+        auto* reducer = sum->to_apply();
+        auto* original_term = sum->mutable_operand(0);
+        auto* pre_proto =
+            comp->AddInstruction(HloInstruction::CreateTuple({mx, sum}));
+        ABSL_ASSIGN_OR_RETURN(auto* preview,
+                              MakeFusionForDiamond({pre_proto, x}));
+        auto cloned = ExtractComputationIntoNewModule(
+            *preview->fused_instructions_computation());
+        ABSL_RETURN_IF_ERROR(
+            module->RemoveEmbeddedComputation(preview->called_computation()));
+        ABSL_RETURN_IF_ERROR(comp->RemoveInstruction(preview));
+        ABSL_RETURN_IF_ERROR(comp->RemoveInstruction(pre_proto));
+        TreeReductionRewriter tree(device_info_);
+        ABSL_RETURN_IF_ERROR(
+            tree.Run(cloned.get(), execution_threads).status());
+        auto* rewritten =
+            cloned->entry_computation()->root_instruction()->operand(1);
+        if (rewritten->opcode() != HloOpcode::kReduce ||
+            rewritten->operand(0)->opcode() != HloOpcode::kReduce ||
+            rewritten->operand(0)->operand(0)->shape().dimensions().size() != 3)
+          continue;
+        int64_t parts = rewritten->operand(0)->shape().dimensions(1);
+        int64_t inner =
+            rewritten->operand(0)->operand(0)->shape().dimensions(2);
+        if (parts <= 131 || parts >= 192 || inner <= 256 || inner > 512 ||
+            (width + inner - 1) / inner != parts)
+          continue;
+        const Shape result_shape = ShapeUtil::MakeShape(F32, {rows, parts});
+        auto indices = [&](int64_t span) {
+          return comp->AddInstruction(HloInstruction::CreateIota(
+              ShapeUtil::MakeShape(S32, {rows, span}), 1));
+        };
+        auto i32s = [&](int64_t span, int32_t value) {
+          auto* scalar = comp->AddInstruction(HloInstruction::CreateConstant(
+              LiteralUtil::CreateR0<int32_t>(value)));
+          return comp->AddInstruction(HloInstruction::CreateBroadcast(
+              ShapeUtil::MakeShape(S32, {rows, span}), scalar, {}));
+        };
+        auto* select_index = indices(parts);
+        HloInstruction* vector = nullptr;
+        for (int64_t part = 0; part < parts; ++part) {
+          HloInstruction* data = nullptr;
+          if (part == 0) {
+            auto* valid = comp->AddInstruction(HloInstruction::CreateCompare(
+                ShapeUtil::MakeShape(PRED, {rows, width}), indices(width),
+                i32s(width, inner), Comparison::Direction::kLt));
+            auto* zeros = comp->AddInstruction(HloInstruction::CreateBroadcast(
+                original_term->shape(), sr_init, {}));
+            data = comp->AddInstruction(HloInstruction::CreateTernary(
+                original_term->shape(), HloOpcode::kSelect, valid,
+                original_term, zeros));
+          } else {
+            int64_t begin = part * inner,
+                    end = std::min(width, (part + 1) * inner);
+            data = comp->AddInstruction(HloInstruction::CreateSlice(
+                ShapeUtil::MakeShape(F32, {rows, end - begin}), original_term,
+                {0, begin}, {rows, end}, {1, 1}));
+          }
+          auto* p = comp->AddInstruction(
+              HloInstruction::CreateReduce(row, data, sr_init, {1}, reducer));
+          auto* b = comp->AddInstruction(
+              HloInstruction::CreateBroadcast(result_shape, p, {0}));
+          if (vector == nullptr) {
+            vector = b;
+          } else {
+            auto* keep = comp->AddInstruction(HloInstruction::CreateCompare(
+                ShapeUtil::MakeShape(PRED, {rows, parts}), select_index,
+                i32s(parts, part), Comparison::Direction::kEq));
+            vector = comp->AddInstruction(HloInstruction::CreateTernary(
+                result_shape, HloOpcode::kSelect, keep, b, vector));
+          }
+        }
+        auto* pair =
+            comp->AddInstruction(HloInstruction::CreateTuple({mx, vector}));
+        ABSL_ASSIGN_OR_RETURN(auto* fusion, MakeFusionForDiamond({pair, x}));
+        ABSL_RETURN_IF_ERROR(comp->RemoveInstruction(pair));
+        ABSL_ASSIGN_OR_RETURN(auto config,
+                              fusion->backend_config<GpuBackendConfig>());
+        auto* block = config.mutable_fusion_backend_config()
+                          ->mutable_block_level_fusion_config();
+        block->add_output_tiles()->add_sizes(1);
+        auto* tile = block->add_output_tiles();
+        tile->add_sizes(1);
+        tile->add_sizes(parts);
+        block->set_num_ctas(1);
+        block->set_num_stages(1);
+        block->set_num_warps(shape.element_type() == F32 ? 8 : 4);
+        ABSL_RETURN_IF_ERROR(fusion->set_backend_config(config));
+        auto attrs = fusion->frontend_attributes();
+        (*attrs.mutable_map())["xla_gpu.row_norm_partial_tree"] =
+            absl::StrCat(width, ",", inner);
+        fusion->set_frontend_attributes(std::move(attrs));
+        auto* fused_max = comp->AddInstruction(
+            HloInstruction::CreateGetTupleElement(mx->shape(), fusion, 0));
+        auto* fused_parts = comp->AddInstruction(
+            HloInstruction::CreateGetTupleElement(result_shape, fusion, 1));
+        ABSL_RETURN_IF_ERROR(comp->ReplaceInstruction(mx, fused_max));
+        auto* outer =
+            comp->AddInstruction(HloInstruction::CreateReduce(
+                                     row, fused_parts, sr_init, {1}, reducer),
+                                 &sum->metadata());
+        ABSL_RETURN_IF_ERROR(comp->ReplaceInstruction(sum, outer));
+        return true;
+      }
+    }
+  }
 
   ABSL_ASSIGN_OR_RETURN(
       std::vector<DiamondDescriptor> diamonds,

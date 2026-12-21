@@ -1347,13 +1347,25 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
     const std::optional<stream_executor::GpuComputeCapability>& gpu_cc) {
   const auto debug_options = fusion.GetModule()->config().debug_options();
 
-  if (fusion.IsMultiOutputFusion() &&
+  // The row normalization pass emits a row vector and its partial sums
+  // together. Both output tiles are indexed by the same row program ID.
+  const auto* rocm = gpu_cc ? gpu_cc->rocm_compute_capability() : nullptr;
+  const Shape& shape = fusion.shape();
+  const bool row_partials = rocm && shape.IsTuple() &&
+                            shape.tuple_shapes().size() == 2 &&
+                            shape.tuple_shapes(0).dimensions().size() == 1 &&
+                            shape.tuple_shapes(1).dimensions().size() == 2 &&
+                            shape.tuple_shapes(0).dimensions(0) ==
+                                shape.tuple_shapes(1).dimensions(0) &&
+                            fusion.frontend_attributes().map().contains(
+                                "xla_gpu.row_norm_partial_tree");
+  if (fusion.IsMultiOutputFusion() && !row_partials &&
       !debug_options.xla_gpu_unsupported_enable_triton_multi_output_fusion() &&
       !(gpu_cc && gpu::AllowsGfx936TritonMof(fusion, *gpu_cc))) {
     return absl::InvalidArgumentError("Multi-output fusion is disabled.");
   }
-
-  CHECK(!debug_options.xla_gpu_experimental_enable_tiling_propagation());
+  CHECK(row_partials ||
+        !debug_options.xla_gpu_experimental_enable_tiling_propagation());
 
   const HloComputation* hlo_computation =
       fusion.fused_instructions_computation();
