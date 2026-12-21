@@ -473,6 +473,12 @@ absl::StatusOr<TritonKernelSource> CreateTritonModule(
         ExtractInstructionIntoNewModule(fusion)->ToString());
   }
 
+  // The math pass runs during XTile lowering, before reduction replay.
+  if (fusion.frontend_attributes().map().contains("xla_gpu.bf16_row_exp_lut")) {
+    triton_module->getOperation()->setAttr("xla_gpu.bf16_row_exp_lut",
+                                           mlir::UnitAttr::get(&mlir_context));
+  }
+
   ABSL_RETURN_IF_ERROR(ir_emitter_triton_internal::LowerXTileToTriton(
       triton_module.get(), mlir_context, fusion, device_info,
       block_level_parameters));

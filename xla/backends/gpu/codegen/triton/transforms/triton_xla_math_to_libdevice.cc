@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 /* Copyright 2025 The OpenXLA Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -255,6 +259,58 @@ void AddPattens(mlir::RewritePatternSet& patterns,
                                                libdevice_path, triple);
 }
 
+class LookupBFloatExp : public mlir::OpRewritePattern<mlir::math::ExpOp> {
+ public:
+  using OpRewritePattern::OpRewritePattern;
+
+ private:
+  mlir::LogicalResult matchAndRewrite(
+      mlir::math::ExpOp op, mlir::PatternRewriter& rewriter) const override {
+    auto module = op->getParentOfType<mlir::ModuleOp>();
+    if (!module || !module->hasAttr("xla_gpu.bf16_row_exp_lut"))
+      return failure();
+    auto result = mlir::dyn_cast<RankedTensorType>(op.getType());
+    if (!result || !result.getElementType().isBF16() || result.getRank() == 0 ||
+        result.getShape().back() != result.getNumElements() ||
+        result.getNumElements() < 64)
+      return failure();
+    using namespace mlir;
+    auto loc = op.getLoc();
+    auto i32_type = result.clone(rewriter.getI32Type());
+    auto i16_type = result.clone(rewriter.getIntegerType(16));
+    // Round to nearest, ties to even. The row pass propagates non-finite
+    // rows after reduction, so no per-element NaN fixup is needed here.
+    Value code;
+    if (auto trunc = op.getOperand().getDefiningOp<arith::TruncFOp>();
+        trunc && cast<RankedTensorType>(trunc.getIn().getType())
+                     .getElementType()
+                     .isF32()) {
+      auto c = [&](int k) -> Value {
+        return arith::ConstantOp::create(
+            rewriter, loc, i32_type,
+            DenseElementsAttr::get(i32_type, rewriter.getI32IntegerAttr(k)));
+      };
+      Value raw = ::mlir::triton::BitcastOp::create(rewriter, loc, i32_type,
+                                                    trunc.getIn());
+      Value hi = arith::ShRUIOp::create(rewriter, loc, raw, c(16));
+      Value odd = arith::AndIOp::create(rewriter, loc, hi, c(1));
+      Value rounded = arith::AddIOp::create(rewriter, loc, raw, c(32767));
+      rounded = arith::AddIOp::create(rewriter, loc, rounded, odd);
+      code = arith::ShRUIOp::create(rewriter, loc, rounded, c(16));
+    } else {
+      auto raw = ::mlir::triton::BitcastOp::create(rewriter, loc, i16_type,
+                                                   op.getOperand());
+      code = arith::ExtUIOp::create(rewriter, loc, i32_type, raw);
+    }
+    Value output = ::mlir::triton::ExternElementwiseOp::create(
+        rewriter, loc, i32_type, ValueRange{code}, "xla_row_exp", "",
+        "__xla_hcu_bf16_row_exp", true);
+    auto narrow = arith::TruncIOp::create(rewriter, loc, i16_type, output);
+    rewriter.replaceOpWithNewOp<::mlir::triton::BitcastOp>(op, result, narrow);
+    return success();
+  }
+};
+
 class TritonXLAMathToLibdevicePass
     : public impl::TritonXLAMathToLibdevicePassBase<
           TritonXLAMathToLibdevicePass> {
@@ -267,6 +323,7 @@ class TritonXLAMathToLibdevicePass
     mlir::MLIRContext* context = &getContext();
 
     mlir::RewritePatternSet patterns(context);
+    patterns.add<LookupBFloatExp>(context, PatternBenefit(4));
 
     llvm::Triple triple(triple_string_);
 

@@ -1022,7 +1022,8 @@ absl::StatusOr<bool> SoftmaxRewriterTriton::RunImpl(
         if (!shape.IsArray() || !shape.is_static() || !shape.has_layout() ||
             !shape.layout().tiles().empty() || shape.dimensions().size() != 2 ||
             shape.layout().minor_to_major(0) != 1 ||
-            (shape.element_type() != F16 && shape.element_type() != F32) ||
+            (shape.element_type() != F16 && shape.element_type() != BF16 &&
+             shape.element_type() != F32) ||
             shape.dimensions(0) < device_info_.core_count())
           continue;
         auto* broad = sub->mutable_operand(1);
@@ -1046,6 +1047,11 @@ absl::StatusOr<bool> SoftmaxRewriterTriton::RunImpl(
             exp->user_count() != 1)
           continue;
         const Shape row = ShapeUtil::MakeShape(F32, {rows});
+        const bool bf16 = shape.element_type() == BF16;
+        if (bf16 && device_info_.shared_memory_per_block() < 4096)
+          continue;
+        const Shape max_row =
+            ShapeUtil::MakeShape(bf16 ? F32 : shape.element_type(), {rows});
         auto* sr_init = sum->mutable_operand(1);
         auto* reducer = sum->to_apply();
         auto* original_term = sum->mutable_operand(0);
@@ -1074,6 +1080,28 @@ absl::StatusOr<bool> SoftmaxRewriterTriton::RunImpl(
         if (parts <= 131 || parts >= 192 || inner <= 256 || inner > 512 ||
             (width + inner - 1) / inner != parts)
           continue;
+        auto* max_output = mx;
+        if (bf16) {
+          const Shape scalar = ShapeUtil::MakeShape(F32, {});
+          HloComputation::Builder builder("wide_max");
+          auto* lhs = builder.AddInstruction(
+              HloInstruction::CreateParameter(0, scalar, "lhs"));
+          auto* rhs = builder.AddInstruction(
+              HloInstruction::CreateParameter(1, scalar, "rhs"));
+          builder.AddInstruction(HloInstruction::CreateBinary(
+              scalar, HloOpcode::kMaximum, lhs, rhs));
+          auto* widened = comp->AddInstruction(HloInstruction::CreateConvert(
+              ShapeUtil::MakeShape(F32, {rows, width}), x));
+          auto* init = comp->AddInstruction(
+              HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(
+                  -std::numeric_limits<float>::infinity())));
+          max_output = comp->AddInstruction(HloInstruction::CreateReduce(
+              row, widened, init, {1},
+              module->AddEmbeddedComputation(builder.Build())));
+          auto* narrow = comp->AddInstruction(
+              HloInstruction::CreateConvert(mx->shape(), max_output));
+          ABSL_RETURN_IF_ERROR(comp->ReplaceInstruction(mx, narrow));
+        }
         const Shape result_shape = ShapeUtil::MakeShape(F32, {rows, parts});
         auto indices = [&](int64_t span) {
           return comp->AddInstruction(HloInstruction::CreateIota(
@@ -1119,8 +1147,8 @@ absl::StatusOr<bool> SoftmaxRewriterTriton::RunImpl(
                 result_shape, HloOpcode::kSelect, keep, b, vector));
           }
         }
-        auto* pair =
-            comp->AddInstruction(HloInstruction::CreateTuple({mx, vector}));
+        auto* pair = comp->AddInstruction(
+            HloInstruction::CreateTuple({max_output, vector}));
         ABSL_ASSIGN_OR_RETURN(auto* fusion, MakeFusionForDiamond({pair, x}));
         ABSL_RETURN_IF_ERROR(comp->RemoveInstruction(pair));
         ABSL_ASSIGN_OR_RETURN(auto config,
@@ -1136,14 +1164,15 @@ absl::StatusOr<bool> SoftmaxRewriterTriton::RunImpl(
         block->set_num_warps(shape.element_type() == F32 ? 8 : 4);
         ABSL_RETURN_IF_ERROR(fusion->set_backend_config(config));
         auto attrs = fusion->frontend_attributes();
+        if (bf16) (*attrs.mutable_map())["xla_gpu.bf16_row_exp_lut"] = "true";
         (*attrs.mutable_map())["xla_gpu.row_norm_partial_tree"] =
             absl::StrCat(width, ",", inner);
         fusion->set_frontend_attributes(std::move(attrs));
         auto* fused_max = comp->AddInstruction(
-            HloInstruction::CreateGetTupleElement(mx->shape(), fusion, 0));
+            HloInstruction::CreateGetTupleElement(max_row, fusion, 0));
         auto* fused_parts = comp->AddInstruction(
             HloInstruction::CreateGetTupleElement(result_shape, fusion, 1));
-        ABSL_RETURN_IF_ERROR(comp->ReplaceInstruction(mx, fused_max));
+        ABSL_RETURN_IF_ERROR(comp->ReplaceInstruction(max_output, fused_max));
         auto* outer =
             comp->AddInstruction(HloInstruction::CreateReduce(
                                      row, fused_parts, sr_init, {1}, reducer),

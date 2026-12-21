@@ -208,6 +208,7 @@ class ReplayRowReduction : public OpRewritePattern<::mlir::triton::ReduceOp> {
         tile <= (kSlots / 2) * kWave || tile > kSlots * kWave)
       return failure();
     const int tail = next_power_of_two(groups - kHead);
+    const bool bf16 = module->hasAttr("xla_gpu.bf16_row_exp_lut");
     const bool fp16 =
         cast<RankedTensorType>(original_max.getSrcs().front().getType())
             .getElementType()
@@ -305,7 +306,7 @@ class ReplayRowReduction : public OpRewritePattern<::mlir::triton::ReduceOp> {
           state.addAttributes(op->getAttrs());
           auto* created = rewriter.create(state);
           // All lanes address the current row for an interior stripe.
-          if ((fp16 && !g.valid) || g.in_bounds) {
+          if (((fp16 || bf16) && !g.valid) || g.in_bounds) {
             if (auto load = dyn_cast<::mlir::triton::LoadOp>(created)) {
               load.getMaskMutable().clear();
               load.getOtherMutable().clear();
@@ -318,7 +319,7 @@ class ReplayRowReduction : public OpRewritePattern<::mlir::triton::ReduceOp> {
       };
       return clone(value);
     };
-    Value virtual_max;
+    Value virtual_max, row_max;
     {
       OpBuilder::InsertionGuard guard(rewriter);
       rewriter.setInsertionPoint(original_max);
@@ -340,7 +341,7 @@ class ReplayRowReduction : public OpRewritePattern<::mlir::triton::ReduceOp> {
             arith::RemUIOp::create(rewriter, loc, i, int_mask(kWave, size));
         Value start =
             arith::MulIOp::create(rewriter, loc, part, int_mask(tile, size));
-        Value largest, has_nan;
+        Value largest, has_nan, pending;
         group.stripes.reserve((tile + kWave - 1) / kWave);
         for (int round = 0; round < tile; round += kWave) {
           auto& stripe = group.stripes.emplace_back(group.count);
@@ -375,7 +376,7 @@ class ReplayRowReduction : public OpRewritePattern<::mlir::triton::ReduceOp> {
                   : arith::SelectOp::create(
                         rewriter, loc, stripe.valid, data,
                         fill(type, -std::numeric_limits<double>::infinity()));
-          if (!fp16) {
+          if (!fp16 && !bf16) {
             largest = largest ? merge_max(largest, masked) : masked;
             continue;
           }
@@ -387,28 +388,50 @@ class ReplayRowReduction : public OpRewritePattern<::mlir::triton::ReduceOp> {
           // Track NaNs independently of maxnum to avoid repeated quieting
           // on the critical path. A sum of squares can overflow to infinity
           // but cannot produce a NaN from non-NaN values.
-          Value magnitude =
-              arith::MulFOp::create(rewriter, loc, masked, masked);
-          has_nan = has_nan ? add(has_nan, magnitude) : magnitude;
+          if (fp16) {
+            Value magnitude =
+                arith::MulFOp::create(rewriter, loc, masked, masked);
+            has_nan = has_nan ? add(has_nan, magnitude) : magnitude;
+          } else if (!pending) {
+            pending = masked;
+          } else {
+            Value bad = arith::CmpFOp::create(
+                rewriter, loc, arith::CmpFPredicate::UNO, pending, masked);
+            has_nan = has_nan
+                          ? arith::OrIOp::create(rewriter, loc, has_nan, bad)
+                                .getResult()
+                          : bad;
+            pending = Value();
+          }
+        }
+        if (pending) {
+          Value bad = arith::CmpFOp::create(
+              rewriter, loc, arith::CmpFPredicate::UNO, pending, pending);
+          has_nan = arith::OrIOp::create(rewriter, loc, has_nan, bad);
         }
         // Fold stripes locally before exchanging the maximum across waves.
         if (group.count > tail) {
           for (int n = size; n > tail * kWave; n /= 2) {
             auto halves = transpose(reshape(largest, {2, n / 2}), {1, 0});
             auto [lo, hi] = split(halves);
-            if (!fp16) {
+            if (!fp16 && !bf16) {
               largest = merge_max(lo, hi);
               continue;
             }
             largest = arith::MaxNumFOp::create(rewriter, loc, lo, hi);
             auto [a, b] =
                 split(transpose(reshape(has_nan, {2, n / 2}), {1, 0}));
-            has_nan = add(a, b);
+            if (fp16)
+              has_nan = add(a, b);
+            else
+              has_nan = arith::OrIOp::create(rewriter, loc, a, b);
           }
         }
-        if (!fp16) return largest;
-        Value bad = arith::CmpFOp::create(
-            rewriter, loc, arith::CmpFPredicate::UNO, has_nan, has_nan);
+        if (!fp16 && !bf16) return largest;
+        Value bad = has_nan;
+        if (fp16)
+          bad = arith::CmpFOp::create(rewriter, loc, arith::CmpFPredicate::UNO,
+                                      has_nan, has_nan);
         auto nan = fill(cast<RankedTensorType>(largest.getType()),
                         std::numeric_limits<double>::quiet_NaN());
         return arith::SelectOp::create(rewriter, loc, bad, nan, largest);
@@ -420,6 +443,7 @@ class ReplayRowReduction : public OpRewritePattern<::mlir::triton::ReduceOp> {
       }
       virtual_max = merge_max(virtual_max, group_max(end, kHead));
       virtual_max = reduce_like(original_max, virtual_max);
+      row_max = virtual_max;
       if (auto t = dyn_cast<RankedTensorType>(
               original_max->getResult(0).getType())) {
         virtual_max =
@@ -479,6 +503,29 @@ class ReplayRowReduction : public OpRewritePattern<::mlir::triton::ReduceOp> {
       remainder = concat(remainder, zeros, remaining);
     }
     Value outputs = concat(partials.front(), remainder, kHead);
+    // A non-finite maximum implies an invalid shifted term. Reproduce the
+    // device library NaN sign for positive infinity before the outer sum.
+    if (bf16) {
+      auto bound = [&](double x) -> Value {
+        return arith::ConstantOp::create(rewriter, loc,
+                                         rewriter.getF32FloatAttr(x));
+      };
+      const double inf = std::numeric_limits<double>::infinity();
+      auto lt = arith::CmpFOp::create(rewriter, loc, arith::CmpFPredicate::OLT,
+                                      row_max, bound(inf));
+      auto gt = arith::CmpFOp::create(rewriter, loc, arith::CmpFPredicate::OGT,
+                                      row_max, bound(-inf));
+      Value finite = arith::AndIOp::create(rewriter, loc, lt, gt);
+      auto tensor = cast<RankedTensorType>(outputs.getType());
+      auto nan = fill(tensor, std::numeric_limits<double>::quiet_NaN());
+      auto pos_inf = arith::CmpFOp::create(
+          rewriter, loc, arith::CmpFPredicate::OEQ, row_max, bound(inf));
+      auto invalid = fill(tensor, -std::numeric_limits<double>::quiet_NaN());
+      auto exceptional =
+          arith::SelectOp::create(rewriter, loc, pos_inf, invalid, nan);
+      outputs =
+          arith::SelectOp::create(rewriter, loc, finite, outputs, exceptional);
+    }
     auto ty = cast<RankedTensorType>(partial_store.getValue().getType());
     outputs = reshape(outputs, ty.getShape());
     rewriter.modifyOpInPlace(partial_store, [&] {
