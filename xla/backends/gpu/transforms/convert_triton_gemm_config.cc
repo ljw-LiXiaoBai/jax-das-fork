@@ -19,7 +19,9 @@ limitations under the License.
 
 #include "xla/backends/gpu/transforms/convert_triton_gemm_config.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <utility>
 #include <variant>
@@ -264,6 +266,175 @@ class ConvertTritonGemmConfigVisitor : public DfsHloRewriteVisitor {
   const se::DeviceDescription& device_description_;
 };
 
+bool HasDenseRows(const Shape& shape) {
+  if (!shape.IsArray() || !shape.has_layout() || !shape.is_static() ||
+      shape.layout().tiles_size() != 0)
+    return false;
+  int rank = shape.dimensions().size();
+  for (int i = 0; i < rank; ++i)
+    if (shape.layout().minor_to_major(i) != rank - 1 - i) return false;
+  return true;
+}
+
+// Match a complete normalized row on the contracting side of a batched
+// matrix multiplication. A partial contraction would repeat or split the
+// reduction. Restrict the fusion to dense, single-use values.
+bool IsGatedRow(const HloInstruction* norm, int64_t k) {
+  if (norm->opcode() != HloOpcode::kFusion || norm->user_count() != 1 ||
+      norm->operand_count() != 1 || !HasDenseRows(norm->shape()) ||
+      !HasDenseRows(norm->operand(0)->shape()) ||
+      norm->shape().element_type() !=
+          norm->operand(0)->shape().element_type() ||
+      norm->shape().dimensions().size() < 2 ||
+      norm->shape().dimensions().back() != k)
+    return false;
+  const auto* root = norm->fused_expression_root();
+  if (root->opcode() == HloOpcode::kConvert) root = root->operand(0);
+  if (root->opcode() != HloOpcode::kDivide ||
+      root->shape().element_type() != F32)
+    return false;
+  auto* product = root->operand(0);
+  auto* denominator = root->operand(1);
+  if (product->opcode() != HloOpcode::kMultiply ||
+      denominator->opcode() != HloOpcode::kBroadcast ||
+      denominator->operand(0)->opcode() != HloOpcode::kAdd)
+    return false;
+  auto* reduction = denominator->operand(0)->operand(0);
+  if (reduction->opcode() != HloOpcode::kReduce ||
+      reduction->operand(0) != product || reduction->dimensions().size() != 1 ||
+      reduction->dimensions()[0] != product->shape().dimensions().size() - 1 ||
+      reduction->to_apply()->root_instruction()->opcode() != HloOpcode::kAdd)
+    return false;
+  auto* gate = product->operand(1);
+  if (gate->opcode() != HloOpcode::kDivide ||
+      gate->operand(1)->opcode() != HloOpcode::kAdd)
+    return false;
+  auto* exp = gate->operand(1)->operand(0);
+  if (exp->opcode() != HloOpcode::kExp ||
+      exp->operand(0)->opcode() != HloOpcode::kNegate ||
+      exp->operand(0)->operand(0) != product->operand(0))
+    return false;
+  const HloInstruction* x = product->operand(0);
+  if (x->opcode() == HloOpcode::kConvert) x = x->operand(0);
+  if (x->opcode() == HloOpcode::kBitcast) x = x->operand(0);
+  if (x->opcode() != HloOpcode::kParameter || !HasDenseRows(x->shape()) ||
+      x->shape().dimensions().empty() || x->shape().dimensions().back() != k)
+    return false;
+  for (auto* inst : norm->fused_instructions()) {
+    if (!HasDenseRows(inst->shape())) return false;
+    if (!inst->IsElementwise() && inst->opcode() != HloOpcode::kParameter &&
+        inst->opcode() != HloOpcode::kBitcast &&
+        inst->opcode() != HloOpcode::kBroadcast &&
+        inst->opcode() != HloOpcode::kConstant && inst != reduction)
+      return false;
+  }
+  return true;
+}
+
+absl::StatusOr<bool> FuseGatedDot(HloInstruction* op,
+                                  const se::DeviceDescription& device) {
+  if (op->opcode() != HloOpcode::kFusion || op->operand_count() != 2)
+    return false;
+  auto* consumer = Cast<HloFusionInstruction>(op);
+  auto* dot = consumer->fused_expression_root();
+  if (dot->opcode() != HloOpcode::kDot || !HasDenseRows(dot->shape()) ||
+      dot->shape().dimensions().size() != 3 ||
+      !HasDenseRows(dot->operand(0)->shape()) ||
+      !HasDenseRows(dot->operand(1)->shape()) ||
+      dot->operand(1)->shape().dimensions().size() != 3 ||
+      dot->precision_config().algorithm() != PrecisionConfig::ALG_UNSET ||
+      dot->operand_count() != 2 ||
+      dot->operand(0)->opcode() != HloOpcode::kParameter ||
+      dot->operand(1)->opcode() != HloOpcode::kParameter ||
+      dot->operand(0)->parameter_number() != 0 ||
+      dot->operand(1)->parameter_number() != 1)
+    return false;
+  auto& dims = dot->dot_dimension_numbers();
+  if (dims.lhs_batch_dimensions_size() != 1 ||
+      dims.rhs_batch_dimensions_size() != 1 ||
+      dims.lhs_batch_dimensions(0) != 0 || dims.rhs_batch_dimensions(0) != 0 ||
+      dims.lhs_contracting_dimensions_size() != 1 ||
+      dims.rhs_contracting_dimensions_size() != 1 ||
+      dims.lhs_contracting_dimensions(0) != 2 ||
+      dims.rhs_contracting_dimensions(0) != 1)
+    return false;
+  auto* view = consumer->mutable_operand(0);
+  if (view->opcode() != HloOpcode::kBitcast || view->user_count() != 1 ||
+      view->shape().dimensions().size() != 3 || view->HasControlDependencies())
+    return false;
+  auto type = dot->shape().element_type();
+  if ((type != F16 && type != BF16 && type != F32) ||
+      view->shape().element_type() != type ||
+      consumer->operand(1)->shape().element_type() != type)
+    return false;
+  int64_t m = dot->shape().dimensions(1), n = dot->shape().dimensions(2);
+  int64_t k = view->shape().dimensions(2);
+  int64_t wave = device.threads_per_warp();
+  bool is_f32 = type == F32;
+  // Normalize each row once. For large FP32 RHS tiles use a smaller
+  // group of rows so the two consecutive K slices fit the dot layout.
+  // BF16 benefits from more work per wave at the same load vector width.
+  constexpr int64_t kSliceBytes = 32 * 1024;
+  const bool slice_rhs = is_f32 && k * n > kSliceBytes / sizeof(float);
+  int64_t rows = is_f32 ? (slice_rhs ? wave / 4 : wave) : wave / 2;
+  int64_t warps = rows / (type == BF16 ? 8 : 4);
+  // Limit the row to two or four elements per lane and avoid partial
+  // tiles or spilling the full K tile out of shared memory.
+  if (wave != 64 || k < 2 * wave || k > 4 * wave || (k & (k - 1)) || n < 32 ||
+      n > wave || (n & (n - 1)) || m % rows || m < rows ||
+      wave * warps > device.threads_per_block_limit() ||
+      k * std::max(rows, n) * (is_f32 ? 4 : 2) >
+          device.shared_memory_per_block())
+    return false;
+  auto* producer = view->mutable_operand(0);
+  if (!IsGatedRow(producer, k) || producer->HasControlDependencies())
+    return false;
+  auto* norm = Cast<HloFusionInstruction>(producer);
+  ABSL_ASSIGN_OR_RETURN(auto config,
+                        consumer->backend_config<GpuBackendConfig>());
+  auto* backend = config.mutable_fusion_backend_config();
+  if (backend->kind() != kTritonNestedGemmFusionKind) return false;
+  ABSL_ASSIGN_OR_RETURN(auto producer_config,
+                        norm->backend_config<GpuBackendConfig>());
+  auto& producer_backend = producer_config.fusion_backend_config();
+  auto& producer_tile = producer_backend.block_level_fusion_config();
+  if (producer_backend.kind() != kTritonFusionKind ||
+      producer_tile.output_tiles_size() != 1 || producer_tile.num_warps() < 1)
+    return false;
+  auto& tile = producer_tile.output_tiles(0);
+  int rank = tile.sizes_size();
+  if (rank < 2 || tile.sizes(rank - 1) != k ||
+      tile.sizes(rank - 2) % producer_tile.num_warps())
+    return false;
+  // Match the standalone reduction's vector width. A different grouping
+  // changes the rounding of the floating-point sum.
+  if (!is_f32 &&
+      tile.sizes(rank - 2) * k != producer_tile.num_warps() * wave * 4)
+    return false;
+  for (int i = 0; i < rank - 2; ++i)
+    if (tile.sizes(i) != 1) return false;
+  xtile::Tile contraction;
+  contraction.add_sizes(k);
+  ABSL_RETURN_IF_ERROR(dot->set_backend_config(contraction));
+  auto* block = backend->mutable_block_level_fusion_config();
+  block->Clear();
+  auto* sizes = block->add_output_tiles();
+  sizes->add_sizes(1);
+  sizes->add_sizes(rows);
+  sizes->add_sizes(n);
+  block->set_num_warps(warps);
+  block->set_num_stages(1);
+  block->set_num_ctas(1);
+  ABSL_RETURN_IF_ERROR(consumer->set_backend_config(config));
+  // Retain the producer's casts, FP32 reduction and quotient. The existing
+  // nested GEMM emitter consumes the normalized LHS from the same tile.
+  consumer->FuseInstruction(view);
+  ABSL_RETURN_IF_ERROR(consumer->parent()->RemoveInstruction(view));
+  consumer->MergeFusionInstruction(norm);
+  ABSL_RETURN_IF_ERROR(consumer->parent()->RemoveInstruction(norm));
+  return true;
+}
+
 }  // namespace
 
 absl::StatusOr<bool> FuseRegularRowsInSelectedTritonGemm(
@@ -293,6 +464,15 @@ absl::StatusOr<bool> ConvertTritonGemmConfig::RunImpl(
     ConvertTritonGemmConfigVisitor visitor(mlir_context_, device_description_);
     ABSL_RETURN_IF_ERROR(computation->Accept(&visitor));
     changed |= visitor.changed();
+    const char* flag = std::getenv("XLA_HCU_ENABLE_GATED_DOT_FUSION");
+    if (flag && absl::string_view(flag) == "1" &&
+        device_description_.gpu_compute_capability().IsRocm()) {
+      for (auto* root : computation->MakeInstructionPostOrder()) {
+        ABSL_ASSIGN_OR_RETURN(bool fused,
+                              FuseGatedDot(root, device_description_));
+        changed |= fused;
+      }
+    }
   }
   return changed;
 }

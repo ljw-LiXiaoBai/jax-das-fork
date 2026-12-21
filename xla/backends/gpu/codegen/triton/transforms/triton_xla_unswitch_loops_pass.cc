@@ -17,7 +17,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <utility>
@@ -552,11 +554,122 @@ class ReplayRowReduction : public OpRewritePattern<::mlir::triton::ReduceOp> {
   }
 };
 
+// Split a large RHS into contiguous K slices after normalizing the whole
+// row. Carry the first dot's FP32 accumulator into the second dot so there
+// is no parallel partial-sum reduction or intermediate rounding.
+static void SliceGatedContraction(::mlir::triton::DotOp dot) {
+  auto a = dyn_cast<RankedTensorType>(dot.getA().getType());
+  auto b = dyn_cast<RankedTensorType>(dot.getB().getType());
+  if (!a || !b || a.getRank() != 2 || b.getRank() != 2 ||
+      !a.hasStaticShape() || !b.hasStaticShape() ||
+      !b.getElementType().isF32() ||
+      !dot.getB().getDefiningOp<::mlir::triton::LoadOp>() ||
+      !dot.getC().getType().getElementType().isF32())
+    return;
+  const int64_t k = b.getDimSize(0);
+  constexpr int64_t kSliceBytes = 32 * 1024;
+  const int64_t bytes = b.getNumElements() * sizeof(float);
+  if (bytes <= kSliceBytes || bytes > 2 * kSliceBytes ||
+      k % 32 != 0 || k != a.getDimSize(1) || a.getDimSize(0) > 16)
+    return;
+
+  OpBuilder builder(dot);
+  auto loc = dot.getLoc();
+  auto halves = [&](Value input, bool rhs) {
+    auto shape = cast<RankedTensorType>(input.getType()).getShape();
+    // Move the half selector to the last axis for tt.split.
+    SmallVector<int64_t> sizes =
+        rhs ? SmallVector<int64_t>{2, k / 2, shape[1]}
+            : SmallVector<int64_t>{shape[0], 2, k / 2};
+    Value view =
+        ::mlir::triton::ReshapeOp::create(builder, loc, sizes, input);
+    SmallVector<int32_t> order = rhs ? SmallVector<int32_t>{1, 2, 0}
+                                     : SmallVector<int32_t>{0, 2, 1};
+    Value transposed =
+        ::mlir::triton::TransOp::create(builder, loc, view, order);
+    auto type = cast<RankedTensorType>(transposed.getType());
+    auto half = RankedTensorType::get(type.getShape().drop_back(),
+                                      type.getElementType());
+    OperationState state(loc, ::mlir::triton::SplitOp::getOperationName());
+    state.addTypes({half, half});
+    state.addOperands(transposed);
+    Operation* split = builder.create(state);
+    return std::pair<Value, Value>(split->getResult(0), split->getResult(1));
+  };
+  auto lhs = halves(dot.getA(), false);
+  auto rhs = halves(dot.getB(), true);
+  Operation* first = builder.clone(*dot.getOperation());
+  first->setOperands(ValueRange{lhs.first, rhs.first, dot.getC()});
+  dot->setOperands(ValueRange{lhs.second, rhs.second, first->getResult(0)});
+}
+
+// Coalescing may widen the normalized LHS from four half values per
+// lane to eight after merging the dot. Preserve the reduction's original
+// order by relaxing only the alignment hint for the load feeding its gate.
+static void ConfigureGatedDots(ModuleOp module) {
+  const char* flag = std::getenv("XLA_HCU_ENABLE_GATED_DOT_FUSION");
+  if (!flag || StringRef(flag) != "1") return;
+  module.walk([&](::mlir::triton::DotOp dot) {
+    auto type = dot.getA().getType().getElementType();
+    Value normalized = dot.getA();
+    if (type.isF16() || type.isBF16()) {
+      auto trunc = normalized.getDefiningOp<arith::TruncFOp>();
+      if (!trunc) return;
+      normalized = trunc.getIn();
+    } else if (!type.isF32()) {
+      return;
+    }
+    auto div = normalized.getDefiningOp<arith::DivFOp>();
+    if (!div) return;
+    auto product = div.getLhs().getDefiningOp<arith::MulFOp>();
+    if (!product) return;
+    auto gate = product.getRhs().getDefiningOp<arith::DivFOp>();
+    auto input = product.getLhs().getDefiningOp<arith::ExtFOp>();
+    if (!gate || (!type.isF32() && !input)) return;
+    auto sum = gate.getRhs().getDefiningOp<arith::AddFOp>();
+    if (!sum) return;
+    auto exp = sum.getLhs().getDefiningOp<::mlir::triton::ExternElementwiseOp>();
+    if (!exp || exp.getSymbol() != "__ocml_exp_f32") return;
+
+    bool row_sum = false;
+    for (Operation* user : product->getUsers()) {
+      if (auto reduce = dyn_cast<::mlir::triton::ReduceOp>(user)) {
+        auto src = dyn_cast<RankedTensorType>(product.getType());
+        if (src && src.getElementType().isF32() &&
+            reduce.getAxis() == src.getRank() - 1) row_sum = true;
+      }
+    }
+    if (!row_sum) return;
+    if (type.isF32()) {
+      if (product.getLhs().getDefiningOp<::mlir::triton::LoadOp>())
+        SliceGatedContraction(dot);
+      return;
+    }
+    auto load = input.getIn().getDefiningOp<::mlir::triton::LoadOp>();
+    if (!load) return;
+    Value base = load.getPtr();
+    while (auto* op = base.getDefiningOp()) {
+      if (!isa<::mlir::triton::AddPtrOp, ::mlir::triton::SplatOp>(op)) return;
+      base = op->getOperand(0);
+    }
+    auto arg = dyn_cast<BlockArgument>(base);
+    auto fn = dot->getParentOfType<::mlir::triton::FuncOp>();
+    if (!arg || !fn || arg.getOwner() != &fn.getBody().front()) return;
+    unsigned index = arg.getArgNumber();
+    auto attr = fn.getArgAttrOfType<IntegerAttr>(index, "tt.divisibility");
+    constexpr int kVectorBytes = 4 * sizeof(uint16_t);
+    if (attr && attr.getInt() > kVectorBytes)
+      fn.setArgAttr(index, "tt.divisibility",
+                    Builder(fn.getContext()).getI32IntegerAttr(kVectorBytes));
+  });
+}
+
 class TritonXLAUnswitchLoopsPass
     : public impl::TritonXLAUnswitchLoopsPassBase<TritonXLAUnswitchLoopsPass> {
  public:
   void runOnOperation() override {
     mlir::RewritePatternSet patterns(&getContext());
+    ConfigureGatedDots(getOperation());
     patterns.add(UnswitchLoop);
     patterns.add<ReplayRowReduction>(&getContext());
     mlir::scf::ForOp::getCanonicalizationPatterns(patterns, &getContext());

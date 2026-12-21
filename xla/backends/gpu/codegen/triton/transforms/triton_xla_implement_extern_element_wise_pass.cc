@@ -23,12 +23,14 @@ limitations under the License.
 // intrinsics. Supports both CUDA and ROCM backends.
 
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <utility>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
+#include "llvm/ADT/STLExtras.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
@@ -227,6 +229,239 @@ class ExpandRowExpLookup : public OpRewritePattern<LLVM::CallOp> {
   }
 };
 
+// Match the rounded reciprocal in a logistic activation. The exponential
+// is nonnegative (or NaN), so the denominator is at least one unless NaN.
+static bool IsLogisticReciprocal(LLVM::FDivOp div) {
+  auto numerator = div.getLhs().getDefiningOp<LLVM::ConstantOp>();
+  auto sum = div.getRhs().getDefiningOp<LLVM::FAddOp>();
+  if (!numerator || !sum || sum.getRhs() != div.getLhs()) return false;
+  auto value = dyn_cast<FloatAttr>(numerator.getValue());
+  auto exp = sum.getLhs().getDefiningOp<LLVM::CallOp>();
+  return value && value.getValue().isExactlyValue(1.0) && exp &&
+         exp.getCallee() == "__ocml_exp_f32";
+}
+
+// Look for contiguous logistic gates followed by pointwise products and
+// normalization. Adjacent quotients must share a denominator so that the
+// reciprocal refinement can be reused. All operands of either group are
+// defined outside that group: the producers are constants, adds or multiplies.
+static bool MatchGatedNormalization(ArrayRef<LLVM::FDivOp> divisions,
+                                    SmallVectorImpl<LLVM::FDivOp>& gates) {
+  if (divisions.size() % 2 != 0) return false;
+  for (auto div : divisions) {
+    auto mul = div.getLhs().getDefiningOp<LLVM::FMulOp>();
+    if (!mul || !div.getRhs().getDefiningOp<LLVM::FAddOp>()) return false;
+    auto gate = mul.getRhs().getDefiningOp<LLVM::FDivOp>();
+    if (!gate || gate->getBlock() != div->getBlock() || !gate->hasOneUse() ||
+        gate.getFastmathFlags() != LLVM::FastmathFlags::none ||
+        !IsLogisticReciprocal(gate))
+      return false;
+    if (!gates.empty() && gates.back()->getNextNode() != gate.getOperation())
+      return false;
+    if (gates.size() % 2 == 1 &&
+        divisions[gates.size() - 1]->getOperand(1) != div.getRhs())
+      return false;
+    gates.push_back(gate);
+  }
+  return true;
+}
+
+// In the normal range AMDGPU lowers strict f32 division to a refined
+// reciprocal and two quotient corrections. Preserve the exact sequence of
+// rounded FMAs. A multiply by a rounded reciprocal alone is not equivalent.
+static Value NormalQuotient(OpBuilder& b, LLVM::FDivOp div, Value one) {
+  auto loc = div.getLoc();
+  Value x = div.getLhs(), y = div.getRhs();
+  Value neg_y = LLVM::FNegOp::create(b, loc, y);
+  auto fma = [&](Value a, Value b_val, Value c) {
+    return LLVM::CallIntrinsicOp::create(b, loc, one.getType(),
+                                         b.getStringAttr("llvm.fma.f32"),
+                                         ValueRange{a, b_val, c})
+        ->getResult(0);
+  };
+  Value r = LLVM::CallIntrinsicOp::create(
+                b, loc, one.getType(), b.getStringAttr("llvm.amdgcn.rcp.f32"),
+                ValueRange{y})
+                ->getResult(0);
+  r = fma(fma(neg_y, r, one), r, r);
+  Value q = LLVM::FMulOp::create(b, loc, x, r);
+  q = fma(fma(neg_y, q, x), r, q);
+  return fma(fma(neg_y, q, x), r, q);
+}
+
+// The denominator of a matched logistic reciprocal is at least one.
+// Its unsigned FP32 encoding preserves positive order. Both signs of
+// NaN and positive infinity sort above any finite positive threshold.
+// A maximum tree therefore needs just one comparison for the group.
+static Value CheckGateBounds(OpBuilder& b, ArrayRef<LLVM::FDivOp> group,
+                             Value hi) {
+  auto loc = group.front()->getLoc();
+  auto bits = [&](Value value) -> Value {
+    return LLVM::BitcastOp::create(b, loc, b.getI32Type(), value);
+  };
+  SmallVector<Value> values;
+  for (auto div : group) values.push_back(bits(div.getRhs()));
+  while (values.size() > 1) {
+    SmallVector<Value> next;
+    for (size_t i = 0; i < values.size(); i += 2) {
+      if (i + 1 == values.size()) {
+        next.push_back(values[i]);
+        continue;
+      }
+      next.push_back(LLVM::CallIntrinsicOp::create(
+                         b, loc, b.getI32Type(),
+                         b.getStringAttr("llvm.umax.i32"),
+                         ValueRange{values[i], values[i + 1]})
+                         ->getResult(0));
+    }
+    values = std::move(next);
+  }
+  return LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::ule, values.front(),
+                              bits(hi));
+}
+
+static void GuardDivisionGroup(ArrayRef<LLVM::FDivOp> group, bool logistic) {
+  auto first = group.front();
+  auto loc = first.getLoc();
+  OpBuilder b(first);
+  auto f32 = b.getF32Type();
+  auto constant = [&](float v) -> Value {
+    return LLVM::ConstantOp::create(b, loc, f32, b.getF32FloatAttr(v));
+  };
+  // Keep both the quotient and the intermediate residuals away from
+  // underflow and overflow. Ordered comparisons also reject NaN and infinity.
+  Value lo = constant(0x1p-32f), hi = constant(0x1p32f), one = constant(1);
+  Value guard;
+  auto check = [&](Value v) {
+    Value mag =
+        LLVM::CallIntrinsicOp::create(
+            b, loc, f32, b.getStringAttr("llvm.fabs.f32"), ValueRange{v})
+            ->getResult(0);
+    Value ok = LLVM::FCmpOp::create(b, loc, LLVM::FCmpPredicate::ole, mag, hi);
+    if (!logistic) {
+      Value lower =
+          LLVM::FCmpOp::create(b, loc, LLVM::FCmpPredicate::oge, mag, lo);
+      ok = LLVM::AndOp::create(b, loc, ok, lower);
+    }
+    if (guard) ok = LLVM::AndOp::create(b, loc, guard, ok);
+    guard = ok;
+  };
+  if (logistic && group.size() > 16) {
+    guard = CheckGateBounds(b, group, hi);
+  } else {
+    for (auto div : group) {
+      if (!logistic) check(div.getLhs());
+      check(div.getRhs());
+    }
+  }
+
+  // Branch once for the entire vector. The original fdiv instructions
+  // handle all exceptional, very small and very large values unchanged.
+  Block* head = first->getBlock();
+  Block* fallback = head->splitBlock(first->getIterator());
+  Block* join =
+      fallback->splitBlock(group.back()->getNextNode()->getIterator());
+  Block* normal = b.createBlock(fallback);
+  b.setInsertionPointToEnd(head);
+  LLVM::CondBrOp::create(b, loc, guard, normal, fallback);
+  b.setInsertionPointToEnd(normal);
+  SmallVector<Value> fast_results, original_results;
+  for (auto div : group) {
+    fast_results.push_back(NormalQuotient(b, div, one));
+    original_results.push_back(div.getResult());
+    div.getResult().replaceAllUsesWith(join->addArgument(f32, loc));
+  }
+  LLVM::BrOp::create(b, loc, fast_results, join);
+  b.setInsertionPointToEnd(fallback);
+  LLVM::BrOp::create(b, loc, original_results, join);
+}
+
+// BF16 software conversion rounds the original FP32 bit pattern and
+// selects the target NaN payload before extracting its high half. When a
+// vector is assembled entirely from such halves, pack pairs directly.
+// Leave rounding, NaN handling and the order of elements untouched.
+static void PackBF16HighHalves(ModuleOp module) {
+  auto is_constant = [](Value value, int64_t expected) {
+    auto c = value.getDefiningOp<LLVM::ConstantOp>();
+    if (!c) return false;
+    auto attr = dyn_cast<IntegerAttr>(c.getValue());
+    return attr && attr.getInt() == expected;
+  };
+  module.walk([&](LLVM::InsertElementOp tail) {
+    auto type = dyn_cast<VectorType>(tail.getType());
+    if (!type || type.getRank() != 1 || type.isScalable() ||
+        !type.getElementType().isBF16())
+      return;
+    int64_t size = type.getNumElements();
+    if (size < 2 || size > 8 || size % 2) return;
+    SmallVector<Value> words(size);
+    Value vector = tail.getResult();
+    for (int64_t i = size - 1; i >= 0; --i) {
+      auto insert = vector.getDefiningOp<LLVM::InsertElementOp>();
+      if (!insert || !is_constant(insert->getOperand(2), i)) return;
+      auto as_bf16 = insert->getOperand(1).getDefiningOp<LLVM::BitcastOp>();
+      if (!as_bf16) return;
+      auto trunc = as_bf16->getOperand(0).getDefiningOp<LLVM::TruncOp>();
+      if (!trunc) return;
+      auto shift = trunc->getOperand(0).getDefiningOp<LLVM::LShrOp>();
+      if (!shift || !shift.getType().isInteger(32) ||
+          !is_constant(shift->getOperand(1), 16))
+        return;
+      words[i] = shift->getOperand(0);
+      vector = insert->getOperand(0);
+    }
+
+    OpBuilder b(tail);
+    auto loc = tail.getLoc();
+    auto i32 = b.getI32Type();
+    auto constant = [&](int32_t value) -> Value {
+      return LLVM::ConstantOp::create(b, loc, i32, b.getI32IntegerAttr(value));
+    };
+    auto pairs = VectorType::get({size / 2}, i32);
+    Value packed = LLVM::UndefOp::create(b, loc, pairs);
+    // perm numbers bytes 0..3 from its second operand and 4..7 from
+    // its first operand. Pick bytes 2 and 3 from each word.
+    Value mask = constant(0x07060302);
+    for (int64_t i = 0; i < size; i += 2) {
+      Value pair = LLVM::CallIntrinsicOp::create(
+                       b, loc, i32, b.getStringAttr("llvm.amdgcn.perm"),
+                       ValueRange{words[i + 1], words[i], mask})
+                       ->getResult(0);
+      packed = LLVM::InsertElementOp::create(b, loc, pairs, packed, pair,
+                                             constant(i / 2));
+    }
+    auto result = LLVM::BitcastOp::create(b, loc, type, packed);
+    tail.getResult().replaceAllUsesWith(result.getResult());
+  });
+}
+
+static void RewriteActivationDivisions(ModuleOp module) {
+  const char* flag = std::getenv("XLA_HCU_ENABLE_GATED_DOT_FUSION");
+  bool gated_dot = flag && StringRef(flag) == "1";
+  if (gated_dot) PackBF16HighHalves(module);
+  SmallVector<SmallVector<LLVM::FDivOp>> groups;
+  module.walk([&](LLVM::FDivOp op) {
+    if (!op.getType().isF32() ||
+        op.getFastmathFlags() != LLVM::FastmathFlags::none)
+      return;
+    if (groups.empty() ||
+        groups.back().back()->getNextNode() != op.getOperation())
+      groups.emplace_back();
+    groups.back().push_back(op);
+  });
+  // Large tiles can expose twice as many consecutive gate reciprocals.
+  // Keep the numerator checks and quotient corrections for normalization
+  // bounded to avoid extending the live ranges of an entire wide row.
+  for (auto& group : llvm::reverse(groups)) {
+    if (group.size() < 4 || group.size() > (gated_dot ? 32 : 16)) continue;
+    SmallVector<LLVM::FDivOp> gates;
+    if (!MatchGatedNormalization(group, gates)) continue;
+    if (group.size() <= 16)
+      GuardDivisionGroup(group, /*logistic=*/false);
+    GuardDivisionGroup(gates, /*logistic=*/true);
+  }
+}
+
 // MLIR pass that inlines extern function calls with LLVM intrinsics
 class TritonXLAImplementExternElementWisePass
     : public impl::TritonXLAImplementExternElementWisePassBase<
@@ -241,7 +476,8 @@ class TritonXLAImplementExternElementWisePass
     mlir::ModuleOp module = getOperation();
     mlir::MLIRContext* context = &getContext();
 
-    // Apply rewrite patterns
+    if (target_ == TargetBackend::ROCM) RewriteActivationDivisions(module);
+
     RewritePatternSet patterns(context);
     patterns.add<RewriteExternCallPattern>(context, target_);
     if (target_ == TargetBackend::ROCM)

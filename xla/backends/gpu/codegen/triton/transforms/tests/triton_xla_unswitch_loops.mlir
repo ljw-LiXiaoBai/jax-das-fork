@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 // Copyright 2026 The OpenXLA Authors. All Rights Reserved.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,6 +16,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // ==============================================================================
+// RUN: env XLA_HCU_ENABLE_GATED_DOT_FUSION=1 xla-opt %s --triton-xla-unswitch-loops | FileCheck %s --check-prefix=GATE
+// RUN: env XLA_HCU_ENABLE_GATED_DOT_FUSION=0 xla-opt %s --triton-xla-unswitch-loops | FileCheck %s --check-prefix=OFF
 // RUN: xla-opt %s --triton-xla-unswitch-loops | FileCheck %s
 
 // CHECK-LABEL: func @single_if
@@ -266,4 +272,83 @@ func.func @for_if_for_if_for_if(%arg0: i32, %condA: i1, %condB: i1, %condC: i1) 
     }
     func.return %for1 : i32
     // CHECK-COUNT-9: scf.for
+}
+
+// GATE-LABEL: tt.func @gated_dot
+// GATE-SAME: tt.divisibility = 16 : i32
+// GATE-SAME: tt.divisibility = 8 : i32
+// GATE-SAME: tt.divisibility = 16 : i32
+// OFF-LABEL: tt.func @gated_dot
+// OFF-SAME: tt.divisibility = 16 : i32
+// OFF-SAME: tt.divisibility = 16 : i32
+// OFF-SAME: tt.divisibility = 16 : i32
+tt.func @gated_dot(%rhs: !tt.ptr<f16> {tt.divisibility = 16 : i32},
+                   %lhs: !tt.ptr<f16> {tt.divisibility = 16 : i32},
+                   %out: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
+  %p = tt.splat %lhs : !tt.ptr<f16> -> tensor<32x128x!tt.ptr<f16>>
+  %x = tt.load %p : tensor<32x128x!tt.ptr<f16>>
+  %f = arith.extf %x : tensor<32x128xf16> to tensor<32x128xf32>
+  %neg = arith.negf %f : tensor<32x128xf32>
+  %e = tt.extern_elementwise %neg {libname = "libdevice", libpath = "", pure = true, symbol = "__ocml_exp_f32"} : (tensor<32x128xf32>) -> tensor<32x128xf32>
+  %one = arith.constant dense<1.0> : tensor<32x128xf32>
+  %sum = arith.addf %e, %one : tensor<32x128xf32>
+  %sig = arith.divf %one, %sum : tensor<32x128xf32>
+  %a = arith.mulf %f, %sig : tensor<32x128xf32>
+  %r = "tt.reduce"(%a) <{axis = 1 : i32}> ({
+  ^bb0(%v0: f32, %v1: f32):
+    %s = arith.addf %v0, %v1 : f32
+    tt.reduce.return %s : f32
+  }) : (tensor<32x128xf32>) -> tensor<32xf32>
+  %row = tt.expand_dims %r {axis = 1 : i32} : tensor<32xf32> -> tensor<32x1xf32>
+  %den = tt.broadcast %row : tensor<32x1xf32> -> tensor<32x128xf32>
+  %div = arith.divf %a, %den : tensor<32x128xf32>
+  %w = arith.truncf %div : tensor<32x128xf32> to tensor<32x128xf16>
+  %q = tt.splat %rhs : !tt.ptr<f16> -> tensor<128x32x!tt.ptr<f16>>
+  %b = tt.load %q : tensor<128x32x!tt.ptr<f16>>
+  %zero = arith.constant dense<0.0> : tensor<32x32xf32>
+  %dot = tt.dot %w, %b, %zero, inputPrecision = tf32 : tensor<32x128xf16> * tensor<128x32xf16> -> tensor<32x32xf32>
+  %res = arith.truncf %dot : tensor<32x32xf32> to tensor<32x32xf16>
+  %addr = tt.splat %out : !tt.ptr<f16> -> tensor<32x32x!tt.ptr<f16>>
+  tt.store %addr, %res : tensor<32x32x!tt.ptr<f16>>
+  tt.return
+}
+
+// GATE-LABEL: tt.func @gated_slices
+// GATE: "tt.reduce"
+// GATE: tt.split
+// GATE: tt.split
+// GATE: %[[PART:.*]] = tt.dot
+// GATE-SAME: tensor<16x128xf32> * tensor<128x64xf32>
+// GATE: tt.dot {{.*}}, %[[PART]]
+// GATE-NOT: tt.dot
+// OFF-LABEL: tt.func @gated_slices
+// OFF-NOT: tt.split
+// OFF: tt.dot
+// OFF-SAME: tensor<16x256xf32> * tensor<256x64xf32>
+tt.func @gated_slices(%rhs: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+                   %lhs: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+                   %out: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+  %p = tt.splat %lhs : !tt.ptr<f32> -> tensor<16x256x!tt.ptr<f32>>
+  %x = tt.load %p : tensor<16x256x!tt.ptr<f32>>
+  %neg = arith.negf %x : tensor<16x256xf32>
+  %e = tt.extern_elementwise %neg {libname = "libdevice", libpath = "", pure = true, symbol = "__ocml_exp_f32"} : (tensor<16x256xf32>) -> tensor<16x256xf32>
+  %one = arith.constant dense<1.0> : tensor<16x256xf32>
+  %sum = arith.addf %e, %one : tensor<16x256xf32>
+  %sig = arith.divf %one, %sum : tensor<16x256xf32>
+  %a = arith.mulf %x, %sig : tensor<16x256xf32>
+  %r = "tt.reduce"(%a) <{axis = 1 : i32}> ({
+  ^bb0(%v0: f32, %v1: f32):
+    %s = arith.addf %v0, %v1 : f32
+    tt.reduce.return %s : f32
+  }) : (tensor<16x256xf32>) -> tensor<16xf32>
+  %row = tt.expand_dims %r {axis = 1 : i32} : tensor<16xf32> -> tensor<16x1xf32>
+  %den = tt.broadcast %row : tensor<16x1xf32> -> tensor<16x256xf32>
+  %div = arith.divf %a, %den : tensor<16x256xf32>
+  %q = tt.splat %rhs : !tt.ptr<f32> -> tensor<256x64x!tt.ptr<f32>>
+  %b = tt.load %q : tensor<256x64x!tt.ptr<f32>>
+  %zero = arith.constant dense<0.0> : tensor<16x64xf32>
+  %dot = tt.dot %div, %b, %zero, inputPrecision = ieee : tensor<16x256xf32> * tensor<256x64xf32> -> tensor<16x64xf32>
+  %addr = tt.splat %out : !tt.ptr<f32> -> tensor<16x64x!tt.ptr<f32>>
+  tt.store %addr, %dot : tensor<16x64x!tt.ptr<f32>>
+  tt.return
 }

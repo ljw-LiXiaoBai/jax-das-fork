@@ -19,6 +19,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/transforms/convert_triton_gemm_config.h"
 
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <utility>
@@ -212,6 +213,111 @@ ENTRY main {
   }
 
 }
+
+#if !defined(_WIN32)
+TEST_P(ConvertTritonGemmConfigTest, GatedRowsRequireFullContractionTile) {
+  constexpr absl::string_view hlo = R"(
+HloModule gated_dot
+
+add {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT sum = f32[] add(a, b)
+}
+
+normalize {
+  p = f16[4,128,128] parameter(0)
+  view = f16[2,2,128,128] bitcast(p)
+  x = f32[2,2,128,128] convert(view)
+  one = f32[] constant(1)
+  ones = f32[2,2,128,128] broadcast(one), dimensions={}
+  neg = f32[2,2,128,128] negate(x)
+  ex = f32[2,2,128,128] exponential(neg)
+  den = f32[2,2,128,128] add(ex, ones)
+  recip = f32[2,2,128,128] divide(ones, den)
+  gate = f32[2,2,128,128] multiply(x, recip)
+  zero = f32[] constant(0)
+  sum = f32[2,2,128] reduce(gate, zero), dimensions={3}, to_apply=add
+  eps = f32[] constant(1e-5)
+  bias = f32[2,2,128] broadcast(eps), dimensions={}
+  shifted = f32[2,2,128] add(sum, bias)
+  divisor = f32[2,2,128,128] broadcast(shifted), dimensions={0,1,2}
+  weights = f32[2,2,128,128] divide(gate, divisor)
+  ROOT out = f16[2,2,128,128] convert(weights)
+}
+
+matmul {
+  lhs = f16[4,128,128] parameter(0)
+  rhs = f16[4,128,32] parameter(1)
+  ROOT prod = f16[4,128,32] dot(lhs, rhs), lhs_batch_dims={0},
+    rhs_batch_dims={0}, lhs_contracting_dims={2}, rhs_contracting_dims={1},
+    backend_config={"sizes":["32"]}
+}
+
+ENTRY main {
+  x = f16[4,128,128] parameter(0)
+  v = f16[4,128,32] parameter(1)
+  norm = f16[2,2,128,128] fusion(x), kind=kCustom, calls=normalize,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{"num_warps":"2",
+        "output_tiles":[{"sizes":["1","1","4","128"]}]}}}
+  view = f16[4,128,128] bitcast(norm)
+  ROOT av = f16[4,128,32] fusion(view, v), kind=kCustom, calls=matmul,
+    backend_config={"fusion_backend_config":{"kind":"__triton_nested_gemm_fusion",
+      "block_level_fusion_config":{"num_warps":"4",
+        "output_tiles":[{"sizes":["1","64","32"]}]}}}
+})";
+  auto module = ParseAndReturnVerifiedModule(hlo).value();
+  auto device = TestGpuDeviceInfo::AMDMI210DeviceInfo();
+  constexpr char kFlag[] = "XLA_HCU_ENABLE_GATED_DOT_FUSION";
+  const char* value = std::getenv(kFlag);
+  const bool had_flag = value != nullptr;
+  const std::string saved = had_flag ? value : "";
+
+  setenv(kFlag, "0", 1);
+  EXPECT_THAT(ConvertTritonGemmConfig(device, &mlir_context_).Run(module.get()),
+              IsOkAndHolds(false));
+  setenv(kFlag, "1", 1);
+  EXPECT_THAT(ConvertTritonGemmConfig(device_description_, &mlir_context_)
+                  .Run(module.get()),
+              IsOkAndHolds(false));
+  device.set_shared_memory_per_block(4096);
+  EXPECT_THAT(ConvertTritonGemmConfig(device, &mlir_context_).Run(module.get()),
+              IsOkAndHolds(false));
+  device.set_shared_memory_per_block(64 * 1024);
+  EXPECT_THAT(ConvertTritonGemmConfig(device, &mlir_context_).Run(module.get()),
+              IsOkAndHolds(true));
+  EXPECT_THAT(ConvertTritonGemmConfig(device, &mlir_context_).Run(module.get()),
+              IsOkAndHolds(false));
+  std::string bf16_hlo(hlo);
+  for (std::string::size_type pos = 0;
+       (pos = bf16_hlo.find("f16", pos)) != std::string::npos;
+       pos += 4) {
+    bf16_hlo.replace(pos, 3, "bf16");
+  }
+  auto bf16_module = ParseAndReturnVerifiedModule(bf16_hlo).value();
+  EXPECT_THAT(ConvertTritonGemmConfig(device, &mlir_context_)
+                  .Run(bf16_module.get()),
+              IsOkAndHolds(true));
+  EXPECT_OK(verifier().Run(bf16_module.get()).status());
+  EXPECT_THAT(bf16_module->ToString(),
+              ::testing::HasSubstr(R"("num_warps":"4")"));
+  if (had_flag) {
+    setenv(kFlag, saved.c_str(), 1);
+  } else {
+    unsetenv(kFlag);
+  }
+  EXPECT_OK(verifier().Run(module.get()).status());
+  EXPECT_TRUE(*RunFileCheck(module->ToString(), R"(
+    CHECK: reduce(
+    CHECK: dot(
+    CHECK-SAME: backend_config={"sizes":["128"]}
+    CHECK: ENTRY
+    CHECK-NOT: bitcast(
+    CHECK: ROOT {{.*}} fusion(
+  )"));
+}
+#endif
 
 TEST_P(ConvertTritonGemmConfigTest, BasicDot) {
   absl::string_view hlo = R"(
