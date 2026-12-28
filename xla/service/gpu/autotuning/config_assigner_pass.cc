@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -1351,7 +1352,12 @@ absl::StatusOr<bool> ConfigAssignerPass::RunImpl(
       }
     }
   }
-  if (library_check_assigner_ != nullptr) {
+  // The primary winner is already valid. Only replace it if the second
+  // measurement wins with the same descriptor in both execution modes.
+  const char* retune = std::getenv("XLA_HCU_F32_LT_RETUNE");
+  if (retune && absl::string_view(retune) == "1" &&
+      library_check_assigner_ && row_gemm_evaluator_) {
+    absl::flat_hash_map<std::string, bool> comparisons;
     for (HloComputation* computation :
          module->MakeNonfusionComputations(execution_threads)) {
       for (HloInstruction* instruction :
@@ -1371,12 +1377,57 @@ absl::StatusOr<bool> ConfigAssignerPass::RunImpl(
               return value != PrecisionConfig::DEFAULT;
             }))
           continue;
+        if (instruction->operand_count() != 2 ||
+            instruction->operand(0) == instruction->operand(1) ||
+            !instruction->shape().IsTuple() ||
+            instruction->shape().tuple_shapes_size() != 2 ||
+            instruction->shape().tuple_shapes(0).element_type() != F32 ||
+            gemm->epilogue() != GemmBackendConfig::DEFAULT ||
+            gemm->beta() != 0 || instruction->has_sharding() ||
+            instruction->HasControlDependencies() ||
+            instruction->HasSideEffect() ||
+            !instruction->output_operand_aliasing().empty()) {
+          continue;
+        }
+        // Tune a clone so rejected or failed candidates cannot mutate live HLO.
+        auto original = IsolateRowGemm(instruction, {instruction});
+        auto candidate = original->Clone("lt_candidate");
+        HloInstruction* trial =
+            candidate->entry_computation()->root_instruction()->mutable_operand(0);
+        const int64_t primary = gemm->selected_algorithm();
         gemm->clear_selected_algorithm();
-        ABSL_RETURN_IF_ERROR(instruction->set_backend_config(backend));
-        ABSL_RETURN_IF_ERROR(
-            library_check_assigner_->AssignConfig(instruction));
-        // Library compaction is excluded from this acceptance candidate.
-
+        ABSL_RETURN_IF_ERROR(trial->set_backend_config(backend));
+        absl::Status status = library_check_assigner_->AssignConfig(trial);
+        if (!status.ok()) {
+          VLOG(1) << "Retaining primary BLASLt selection: " << status;
+          continue;
+        }
+        ABSL_ASSIGN_OR_RETURN(auto tuned, trial->backend_config<GpuBackendConfig>());
+        const auto& challenger = tuned.gemm_backend_config();
+        if (!challenger.has_selected_algorithm() ||
+            primary == challenger.selected_algorithm() ||
+            !ShapeUtil::Equal(trial->shape(), instruction->shape()) ||
+            gemm->autotune_workspace_size() != challenger.autotune_workspace_size()) {
+          continue;
+        }
+        // Cache decisions only within this module and for identical layouts,
+        // precision, library configs, and pairs of solutions.
+        const std::string key = absl::StrCat(
+            instruction->operand(0)->shape().ToString(true), ";",
+            instruction->operand(1)->shape().ToString(true), ";",
+            instruction->shape().ToString(true), ";", primary, ";",
+            tuned.SerializeAsString());
+        auto [it, inserted] = comparisons.try_emplace(key, false);
+        if (inserted) {
+          auto decision = row_gemm_evaluator_(*original, *candidate);
+          it->second = decision.ok() && !decision->IsForbidden();
+          VLOG(1) << "BLASLt paired timing primary=" << primary
+                  << " challenger=" << challenger.selected_algorithm()
+                  << " accepted=" << it->second;
+        }
+        if (it->second) {
+          ABSL_RETURN_IF_ERROR(instruction->set_backend_config(tuned));
+        }
       }
     }
   }

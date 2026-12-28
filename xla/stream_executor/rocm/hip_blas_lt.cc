@@ -20,6 +20,7 @@ limitations under the License.
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <string>
@@ -95,6 +96,27 @@ void GroupGemmUpdateArgs(
     gpu::RaggedDotMode ragged_mode, uint32_t num_gemms, int32_t activation_type,
     int8_t bias_type, bool has_matrix_bias);
 namespace {
+
+// A tagged positive int64 keeps existing ordinal-only executables readable.
+// Bit 62 distinguishes solution keys from ordinals. The upper payload binds
+// the solution to its library build, the low 32 bits hold the solution ID.
+constexpr uint64_t kSolutionTag = uint64_t{1} << 62;
+
+uint64_t SolutionPrefix(hipblasLtHandle_t handle) {
+  int version = 0;
+  char revision[256] = {};
+  if (hipblasLtGetVersion(handle, &version) != HIPBLAS_STATUS_SUCCESS ||
+      hipblasLtGetGitRevision(handle, revision) != HIPBLAS_STATUS_SUCCESS ||
+      !revision[0]) {
+    return 0;
+  }
+  uint32_t hash = 2166136261u ^ static_cast<uint32_t>(version);
+  for (unsigned char byte : revision) {
+    if (!byte) break;
+    hash = (hash ^ byte) * 16777619u;
+  }
+  return kSolutionTag | (static_cast<uint64_t>(hash & 0x3fffffff) << 32);
+}
 
 template <typename T>
 absl::Status SetAttr(hipblasLtMatrixLayout_t handle,
@@ -247,6 +269,7 @@ auto BlasLt::RegularMatmulPlan::GetAlgorithms(size_t max_algorithm_count,
     max_workspace_size = xla::RoundDownTo<size_t>(max_workspace_size, 256);
   }
   max_algorithm_count = std::min(max_algorithm_count, size_t{INT_MAX});
+  uint64_t prefix = 0;
   std::vector<hipblasLtMatmulHeuristicResult_t> results(max_algorithm_count);
   {
     absl::MutexLock lock(blas_lt_.mu_);
@@ -320,6 +343,7 @@ auto BlasLt::RegularMatmulPlan::GetAlgorithms(size_t max_algorithm_count,
       SE_HIPBLAS_RETURN_IF_ERROR(error);
     }
     results.resize(found_algorithm_count);
+    if (use_solution_keys_) prefix = SolutionPrefix(blas_lt_.handle_.get());
   }  // end mutex block
 
   std::vector<MatmulAlgorithm> algorithms;
@@ -338,9 +362,67 @@ auto BlasLt::RegularMatmulPlan::GetAlgorithms(size_t max_algorithm_count,
         }
       }
       algorithms.push_back({result.algo, workspace_size});
+      if (prefix != 0) {
+        auto algo = result.algo;
+        const int id = hipblaslt_ext::getIndexFromAlgo(algo);
+        if (id >= 0) algorithms.back().selection_key = prefix | id;
+      }
     }
   }
   return algorithms;
+}
+
+absl::Status BlasLt::RegularMatmulPlan::SetCachedAlgorithm(
+    size_t key, size_t count, size_t workspace_limit) {
+  if ((key >> 62) != 1) {
+    return gpu::BlasLt::MatmulPlan::SetCachedAlgorithm(key, count,
+                                                       workspace_limit);
+  }
+  if (cached_algorithm_idx_ == key && cached_workspace_size_ == workspace_limit &&
+      cached_algorithm_count_ == count) {
+    return absl::OkStatus();
+  }
+
+  // An older query for this descriptor may have returned a different order
+  // or omitted this solution altogether. Resolve by ID and check support
+  // against the live descriptor rather than reusing an ordinal.
+  cached_algorithm_idx_.reset();
+  cached_algorithms_.clear();
+  const uint32_t id = static_cast<uint32_t>(key);
+  if (id <= INT_MAX && scale_workspace_size_ == 0) {
+    absl::MutexLock lock(blas_lt_.mu_);
+    TF_RET_CHECK(blas_lt_.handle_ != nullptr);
+    auto activation = blas_lt_.executor_->Activate();
+    auto handle = blas_lt_.handle_.get();
+    std::vector<int> ids{static_cast<int>(id)};
+    std::vector<hipblasLtMatmulHeuristicResult_t> candidates;
+    size_t bytes = 0;
+    if (SolutionPrefix(handle) == (key & 0xffffffff00000000ULL) &&
+        hipblaslt_ext::getAlgosFromIndex(handle, ids, candidates) ==
+            HIPBLAS_STATUS_SUCCESS &&
+        candidates.size() == 1 &&
+        hipblaslt_ext::getIndexFromAlgo(candidates[0].algo) == ids[0] &&
+        hipblaslt_ext::matmulIsAlgoSupported(
+            handle, op_desc_.get(), &alpha_[0], a_desc_.get(), b_desc_.get(),
+            &beta_[0], c_desc_.get(), d_desc_.get(), candidates[0].algo,
+            bytes) == HIPBLAS_STATUS_SUCCESS &&
+        bytes <= workspace_limit) {
+      ABSL_RETURN_IF_ERROR(SetAlgorithm({candidates[0].algo, bytes}));
+      cached_algorithm_count_ = count;
+      cached_workspace_size_ = workspace_limit;
+      cached_algorithm_idx_ = key;
+      VLOG(2) << "Restored hipBLASLt solution " << id;
+      return absl::OkStatus();
+    }
+  }
+  LOG(WARNING) << "Unavailable hipBLASLt solution " << id
+               << ", using the current library default";
+  // Remember a successful fallback under the requested key. Otherwise each
+  // invocation of the same executable repeats the failed lookup and warning.
+  ABSL_RETURN_IF_ERROR(gpu::BlasLt::MatmulPlan::SetCachedAlgorithm(
+      0, count, workspace_limit));
+  cached_algorithm_idx_ = key;
+  return absl::OkStatus();
 }
 
 absl::StatusOr<BlasLt::MatmulPlanPtr> BlasLt::GetMatmulPlan(
@@ -450,6 +532,11 @@ absl::StatusOr<BlasLt::MatmulPlanPtr> BlasLt::GetMatmulPlan(
   const auto* rocm_cc = executor_->GetDeviceDescription()
                             .gpu_compute_capability()
                             .rocm_compute_capability();
+  const char* stable = std::getenv("XLA_HCU_STABLE_LT_SOLUTIONS");
+  plan->use_solution_keys_ =
+      stable && std::string(stable) == "1" && epilogue == Epilogue::kDefault &&
+      lhs_layout.dtype == xla::F32 && rhs_layout.dtype == xla::F32 &&
+      output_layout.dtype == xla::F32 && c_layout.dtype == xla::F32;
   if (rocm_cc != nullptr && rocm_cc->gfx_version() == "gfx92a") {
     plan->batch_size_ = output_layout.batch_size;
     plan->scale_workspace_size_ = cfg.BatchedFp8ScaleWorkspaceSize();

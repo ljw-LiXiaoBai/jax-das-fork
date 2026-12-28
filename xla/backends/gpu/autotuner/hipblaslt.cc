@@ -265,7 +265,7 @@ HipblasLtBackend::GetSupportedConfigs(const HloInstruction& instr) {
     for (int i = 0; i < num_algorithms; ++i) {
       auto config = std::make_unique<BackendConfig>();
       auto* gemm_key = config->mutable_gemm();
-      gemm_key->set_algorithm(i);
+      gemm_key->set_algorithm(algorithms[i].selection_key.value_or(i));
       gemm_key->set_autotune_workspace_size(workspace_size);
       configs.push_back(std::move(config));
     }

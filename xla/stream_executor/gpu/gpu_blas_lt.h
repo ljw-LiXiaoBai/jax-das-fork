@@ -224,6 +224,8 @@ struct BlasLt {
   struct MatmulAlgorithm {
     std::any opaque_algo;
     size_t workspace_size;
+    // Library-specific persistent selection key, when candidate order is unstable.
+    std::optional<int64_t> selection_key = std::nullopt;
   };
 
   struct MemoryArgs {
@@ -258,9 +260,9 @@ struct BlasLt {
 
     // Same as above but combines GetAlgorithms and SetAlgorithm calls with
     // a cached list of algorithms.
-    absl::Status SetCachedAlgorithm(size_t algorithm_idx,
-                                    size_t max_algorithm_count,
-                                    size_t max_workspace_size);
+    virtual absl::Status SetCachedAlgorithm(size_t algorithm_idx,
+                                            size_t max_algorithm_count,
+                                            size_t max_workspace_size);
 
     virtual ~MatmulPlan() = default;
 

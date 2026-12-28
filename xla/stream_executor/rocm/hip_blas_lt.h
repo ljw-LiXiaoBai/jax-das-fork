@@ -126,6 +126,10 @@ class BlasLt : public gpu::BlasLt {
 
     ~RegularMatmulPlan() override = default;
 
+    absl::Status SetCachedAlgorithm(size_t algorithm_idx,
+                                    size_t max_algorithm_count,
+                                    size_t max_workspace_size) override;
+
     absl::Status ExecuteOnStream(
         Stream* stream, const gpu::BlasLt::MemoryArgs& args,
         blas::ProfileResult* profile_result) const override;
@@ -156,6 +160,7 @@ class BlasLt : public gpu::BlasLt {
     MatrixLayout d_desc_;
     alignas(16) std::array<uint8_t, kMaxScaleBytes> alpha_, beta_;
     bool must_swap_operands_;
+    bool use_solution_keys_ = false;
     mutable std::optional<hipblasLtMatmulAlgo_t> algorithm_;
     size_t workspace_size_ = 0;
     int64_t batch_size_ = 1;
