@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -868,6 +869,177 @@ DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamondImpl(
   return producer;
 }
 
+// Several attention blocks may share a row maximum and denominator. Keep the
+// original trees and masks, but compute all outputs in one full-row tile.
+absl::StatusOr<bool> TryFusePartitionedSoftmax(HloInstruction* denom) {
+  using Op = HloOpcode;
+  using Inst = HloInstruction;
+  if (denom->opcode() != Op::kBroadcast ||
+      denom->operand(0)->opcode() != Op::kAdd ||
+      denom->user_count() < 2 || denom->user_count() > 4) return false;
+  const Shape& shape = denom->shape();
+  const int rank = shape.dimensions().size();
+  if (rank < 2 || rank > 6 || !shape.is_static() || shape.element_type() != F32 ||
+      !HasDefaultLayout(shape)) return false;
+  const int64_t width = shape.dimensions(rank - 1);
+  // Bound the per-program row footprint and avoid launching on empty rows.
+  if (width < 512 || width > 4096 || ShapeUtil::ElementsIn(shape) == 0)
+    return false;
+  int padded = 1;
+  while (padded < width) padded *= 2;
+  if (padded * denom->user_count() > 16384) return false;
+
+  auto row_broadcast = [&](Inst* b) {
+    if (b->opcode() != Op::kBroadcast || b->shape() != shape ||
+        b->dimensions().size() != rank - 1) return false;
+    for (int i = 0; i < rank - 1; ++i)
+      if (b->dimensions()[i] != i) return false;
+    return true;
+  };
+  if (!row_broadcast(denom) || denom->IsRoot()) return false;
+  std::vector<Inst*> roots;
+  absl::flat_hash_set<Inst*> group, inputs, terms;
+  Inst* max_bcast = nullptr;
+  group.insert(denom);
+  for (Inst* div : denom->users()) {
+    if (div->opcode() != Op::kDivide || div->operand(1) != denom ||
+        div->IsDead() || div->shape() != shape) return false;
+    Inst* exp = div->mutable_operand(0);
+    if (exp->opcode() != Op::kExp || exp->user_count() != 2 ||
+        !terms.insert(exp).second) return false;
+    Inst* sub = exp->mutable_operand(0);
+    if (sub->opcode() != Op::kSubtract) return false;
+    Inst* b = sub->mutable_operand(1);
+    if (!row_broadcast(b) || (max_bcast && b != max_bcast)) return false;
+    max_bcast = b;
+    Inst* x = sub->mutable_operand(0);
+    if (x->shape() != shape || !inputs.insert(x).second) return false;
+    roots.push_back(div);
+    group.insert(div);
+    group.insert(exp);
+    group.insert(sub);
+    group.insert(b);
+    // Include simple row-preserving bitcasts here. Deferring them to the
+    // priority fusion pass may re-tile a full row with extra adjacent rows.
+    auto include_row_view = [&](Inst* view) {
+      if (view->opcode() != Op::kBitcast || view->HasControlDependencies() ||
+          view->has_sharding() || !HasDefaultLayout(view->shape())) return;
+      const Shape& src = view->operand(0)->shape();
+      const Shape& dst = view->shape();
+      if (src.dimensions().empty() || dst.dimensions().empty() ||
+          !src.is_static() || !HasDefaultLayout(src) ||
+          src.element_type() != dst.element_type() ||
+          src.dimensions().back() != width || dst.dimensions().back() != width)
+        return;
+      group.insert(view);
+    };
+    include_row_view(x);
+    if (x->opcode() == Op::kSelect &&
+        x->operand(0)->opcode() == Op::kBroadcast &&
+        x->operand(1)->shape() == shape &&
+        IsBroadcastOfScalarConstant(*x->operand(2))) {
+      include_row_view(x->mutable_operand(1));
+      include_row_view(x->mutable_operand(0)->mutable_operand(0));
+      group.insert(x);
+      group.insert(x->mutable_operand(0));
+      group.insert(x->mutable_operand(2));
+      group.insert(x->mutable_operand(2)->mutable_operand(0));
+    }
+  }
+  auto match_tree = [&](Inst* top, Op op, absl::flat_hash_set<Inst*> leaves) {
+    std::vector<Inst*> stack{top};
+    int remaining = 2 * leaves.size() - 1;
+    while (!stack.empty()) {
+      Inst* node = stack.back();
+      stack.pop_back();
+      if (--remaining < 0) return false;
+      group.insert(node);
+      if (node->opcode() == op) {
+        stack.push_back(node->mutable_operand(0));
+        stack.push_back(node->mutable_operand(1));
+        continue;
+      }
+      if (node->opcode() != Op::kReduce || node->operand_count() != 2 ||
+          node->dimensions().size() != 1 ||
+          node->dimensions().front() != rank - 1 ||
+          !leaves.erase(node->mutable_operand(0))) return false;
+      Inst* root = node->to_apply()->root_instruction();
+      if (root->opcode() != op || root->operand(0) == root->operand(1) ||
+          root->operand(0)->opcode() != Op::kParameter ||
+          root->operand(1)->opcode() != Op::kParameter) return false;
+      Inst* init = node->mutable_operand(1);
+      const float identity =
+          op == Op::kAdd ? 0.f : -std::numeric_limits<float>::infinity();
+      if (!init->IsConstant() || !init->literal().IsAllFloat(identity)) return false;
+      group.insert(init);
+    }
+    return leaves.empty();
+  };
+  if (!match_tree(denom->mutable_operand(0), Op::kAdd, terms) ||
+      !match_tree(max_bcast->mutable_operand(0), Op::kMaximum, inputs))
+    return false;
+  for (Inst* node : group) {
+    if (node->IsRoot() || node->HasControlDependencies() || node->has_sharding() ||
+        node->HasSideEffect() || !HasDefaultLayout(node->shape())) return false;
+    if (node->opcode() == Op::kDivide || node->IsConstant() ||
+        node->opcode() == Op::kBroadcast || node->opcode() == Op::kBitcast)
+      continue;
+    for (Inst* user : node->users())
+      if (!group.contains(user)) return false;
+  }
+  // Respect explicit requests for deterministic reductions.
+  const auto& options = denom->GetModule()->config().debug_options();
+  if (options.xla_gpu_deterministic_ops() ||
+      options.xla_gpu_exclude_nondeterministic_ops())
+    return false;
+  HloComputation::Builder builder("partitioned_softmax");
+  absl::flat_hash_map<Inst*, Inst*> mapped;
+  std::vector<Inst*> params, results;
+  std::function<Inst*(Inst*)> clone = [&](Inst* node) -> Inst* {
+    if (auto it = mapped.find(node); it != mapped.end()) return it->second;
+    if (!group.contains(node)) {
+      int index = params.size();
+      params.push_back(node);
+      return mapped[node] = builder.AddInstruction(HloInstruction::CreateParameter(
+          index, node->shape(), absl::StrCat("arg", index)));
+    }
+    std::vector<Inst*> args;
+    for (Inst* operand : node->mutable_operands()) args.push_back(clone(operand));
+    return mapped[node] = builder.AddInstruction(
+        node->CloneWithNewOperands(node->shape(), args));
+  };
+  for (Inst* div : roots) results.push_back(clone(div));
+  for (Inst* param : params)
+    if (!HasDefaultLayout(param->shape()) || !param->shape().is_static())
+      return false;
+  auto* tuple = builder.AddInstruction(Inst::CreateTuple(results));
+  auto* comp = denom->parent();
+  auto* module = comp->parent();
+  auto* body = module->AddComputationAndUnifyNamesAndIds(builder.Build(), false);
+  auto* fusion = comp->AddInstruction(Inst::CreateFusion(
+      tuple->shape(), Inst::FusionKind::kCustom, params, body));
+  module->SetAndUniquifyInstrName(fusion, "partitioned_softmax");
+  GpuBackendConfig config;
+  auto* backend = config.mutable_fusion_backend_config();
+  backend->set_kind(kTritonFusionKind);
+  auto* block = backend->mutable_block_level_fusion_config();
+  for (int i = 0; i < static_cast<int>(roots.size()); ++i) {
+    auto* tile = block->add_output_tiles();
+    for (int j = 0; j < rank - 1; ++j) tile->add_sizes(1);
+    tile->add_sizes(width);
+  }
+  block->set_num_ctas(1);
+  block->set_num_stages(1);
+  block->set_num_warps(padded >= 2048 ? 4 : 2);
+  ABSL_RETURN_IF_ERROR(fusion->set_backend_config(config));
+  for (int i = 0; i < static_cast<int>(roots.size()); ++i) {
+    auto* output = comp->AddInstruction(
+        Inst::CreateGetTupleElement(shape, fusion, i));
+    ABSL_RETURN_IF_ERROR(roots[i]->ReplaceAllUsesWith(output));
+  }
+  return true;
+}
+
 }  // anonymous namespace
 
 DiamondMatchingDecision
@@ -994,6 +1166,23 @@ absl::StatusOr<bool> SoftmaxRewriterTriton::RunImpl(
 
   const auto* rocm =
       device_info_.gpu_compute_capability().rocm_compute_capability();
+  bool partitioned = false;
+  const char* enable = std::getenv("XLA_HCU_MULTI_ROW_SOFTMAX");
+  // Independent result tiles need the experimental tiling pipeline.
+  // Keep the original computation on other pipelines or devices.
+  if (enable_softmax_rewriter_ && rocm && enable && use_experimental_tiling_ &&
+      module->config().debug_options()
+          .xla_gpu_experimental_enable_same_shape_multi_output_fusion() &&
+      absl::string_view(enable) == "1" && device_info_.threads_per_warp() == 64 &&
+      device_info_.threads_per_block_limit() >= 256) {
+    for (auto* comp : module->MakeNonfusionComputations(execution_threads)) {
+      for (auto* instr : comp->MakeInstructionPostOrder()) {
+        ABSL_ASSIGN_OR_RETURN(bool fused, TryFusePartitionedSoftmax(instr));
+        partitioned |= fused;
+      }
+    }
+  }
+
   // Use the device reduction rewriter to derive legal partitions. Preserve
   // a real HLO expression for every partial, even if the subsequent Triton
   // pass cannot combine the row loads.
@@ -1187,7 +1376,7 @@ absl::StatusOr<bool> SoftmaxRewriterTriton::RunImpl(
       std::vector<DiamondDescriptor> diamonds,
       FindAllFusibleNormalizationDiamonds(*module, execution_threads));
 
-  bool changed = false;
+  bool changed = partitioned;
   // The diamonds must be emitted in reverse order, to make sure that producer
   // instructions are emitted correctly when the root of diamond n is exactly
   // the producer of diamond n+1.
